@@ -314,3 +314,69 @@ Layer's wrapper around the FDB Java binding's `Transaction`.
 | `Commit(t)` | `FDBRecordContext.commit()`/`commitAsync()`, wrapping `Transaction.commit()`; a conflict fails with `FDBError.NOT_COMMITTED`. |
 | `Abort(t)` | `FDBRecordContext.close()` with no commit, or `Transaction.cancel()`; discards the write buffer and read set. |
 | `Retry(t)` | The retry loop in `FDBDatabaseRunnerImpl`, driven by `FDBDatabase.run`/`runAsync`; opens a fresh `FDBRecordContext` for the next attempt. |
+
+## Synchronized session spec
+
+`SynchronizedSession.tla` models `SynchronizedSession` (fdb-extensions) and
+`SynchronizedSessionRunner` on top of `FDBTransaction`, through
+`INSTANCE FDBTransaction`. Sessions contend for one lock. Each transaction
+runs one program: initialize (`initializeSessionAsync`), work (`checkLockAsync`,
+the work, `updateLockSessionLeaseEndTime`), `releaseLock`, or `endAnySession`.
+A conflict abort is retried, as in `FDBDatabaseRunnerImpl`. A
+`SynchronizedSessionLockedException` ends the session.
+
+The model has three keys: `LockKey` and `LeaseKey` (the lock subspace, cleared
+together) and `DataKey` (written by the guarded work). Several work
+transactions of one session can run at the same time, as in the Java runner.
+
+### Properties checked
+
+- `WorkUnderLock`: a work transaction commits only while its own session holds
+  the lock. This is mutual exclusion.
+- `DataWritesUnderLock`: the same fact read from the data. The session that
+  changed `DataKey` held the lock in the version it replaced.
+- `NoInterleavedSessions`: the work commits of one session are contiguous.
+- `LockNeverReturns`: a session that lost the lock never holds it again.
+- `InitDecisionCurrent`: a successful initialization replaced the lock it read.
+- The `FDBTransaction` invariants (`MonotonicVersions`, `SerializableHistory`,
+  `SnapshotConsistency`), under `Base` names.
+
+### Modelling choices
+
+- Lease expiry is arbitrary: a lock with a lease can always be taken or not
+  taken. The Java class says correctness does not depend on synchronized
+  clocks, so the model checks every possible clock instead of one.
+- The lease write is a plain blind write. The real code uses `BYTE_MAX`, so the
+  largest end time wins. Safety does not depend on the lease value, so this
+  difference does not change any check above.
+- Not modelled: `checkActiveSessionExists`, liveness (a session eventually
+  gets the lock), and lease length.
+
+### Run
+
+Run from `docs/tla/`. Add `-metadir <temporary directory>` to keep the
+`states/` directory out of the source tree.
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config SynchronizedSession.cfg SynchronizedSession.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `SynchronizedSession.cfg` (2 sessions, 4 transactions) | No error | 8,979 / 4,253, depth 35 |
+| `SynchronizedSessionLarge.cfg` (5 transactions, `endAnySession` allowed) | No error | 592,917 / 252,776, depth 46 |
+
+### Reachability witnesses and mutations
+
+These configs are expected to fail. The witnesses show that the interleavings
+that matter are reachable, so the checks above are not vacuous. Each mutation
+weakens the protocol and shows that a check can fail.
+
+| Config | Expected failure |
+| --- | --- |
+| `SynchronizedSessionWitnessTakeover.cfg` | `NoTakeoverHappened`: one session takes the lock from another. |
+| `SynchronizedSessionWitnessLostLock.cfg` | `NoWorkerLostLock`: a work transaction finds another session holding the lock. |
+| `SynchronizedSessionWitnessConflictAbort.cfg` | `NoWorkConflictAbort`: a work transaction aborts on a conflict. |
+| `SynchronizedSessionBugWorkSnapshotLock.cfg` | `WorkUnderLock`: work reads the lock with a snapshot read, so it adds no conflict and commits after a takeover. |
+| `SynchronizedSessionBugInitSnapshotLock.cfg` | `InitDecisionCurrent`: initialization reads the lock with a snapshot read, so two sessions can both take a free lock. |

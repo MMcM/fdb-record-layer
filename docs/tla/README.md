@@ -520,17 +520,17 @@ key, as in the store.
   heartbeat either stops (the heartbeat is live) or goes on (it expired). The
   Java code compares against the client's wall clock; the model covers every
   clock, including skew.
-- The index is idempotent: an entry is overwritten, never counted. Non-idempotent
-  indexes (the double-counting class of bug, #4405) need counters and a range
-  set check on user writes, and are not modelled.
+- The index is idempotent: an entry is overwritten, never counted. A counting
+  index (the double-counting class of bug, #4405) and
+  `WRITE_ONLY_WITH_TRACKING` are in "Online indexer: counting and tracking"
+  below.
 - A chunk scans the records with a read conflict (`ChunkRecordConflict`). The
   Java code scans at snapshot isolation for an idempotent index and adds a read
   conflict for each indexed record, which gives the same conflicts.
 - A chunk covers a run of unbuilt records from the first missing one, as far as
   a nondeterministic limit allows.
 - Not modelled: the indexing type stamp, mismatch policies, the pending write
-  queue (`WRITE_ONLY_WITH_QUEUE`), the tracking table
-  (`WRITE_ONLY_WITH_TRACKING`), multi-target and mutual builds, unique indexes
+  queue (`WRITE_ONLY_WITH_QUEUE`), multi-target and mutual builds, unique indexes
   (`READABLE_UNIQUE_PENDING`), throttling, merges, and the scrubber.
 - A run starts with a readable index and no records. Rebuild from disabled is
   not modelled.
@@ -584,6 +584,101 @@ and shows which check catches it.
   the range set is already complete, so with the mutation
   `OnlineIndexerBugFinishNoRangeCheck.cfg` only the external `markReadable`
   caller produces a wrong result.
+
+## Online indexer: counting and tracking
+
+`OnlineIndexerCounting.tla` extends the online indexer model to an index that
+is not idempotent, an aggregate such as a sum, in two write-only states:
+
+- `WRITE_ONLY` (`Mode = "counting"`): a user write adds to the aggregate only if
+  the range set marks the record built, through
+  `StandardIndexMaintainer.updateWriteOnlyByRecords`. An unbuilt record is left
+  to the chunk that will scan it.
+- `WRITE_ONLY_WITH_TRACKING` (`Mode = "tracking"`): an insert is indexed and
+  tracked at once. An update or delete reads the tracking table with a
+  conflict; a tracked record is maintained. An untracked one is checked
+  against the range set at snapshot isolation, with a read conflict on that
+  record's key only; a built record is maintained, and an unbuilt one has its
+  new value indexed and is tracked. A chunk skips the tracked records.
+
+How the model differs from `OnlineIndexer.tla`:
+
+- The aggregate is a set of delta keys, one per transaction, each written only
+  by that transaction. The aggregate is the sum of the keys that exist. This
+  models an atomic ADD: the deltas never conflict and they commute. A user write
+  adds `new - old`, and a chunk adds the sum over the records it indexes.
+- A seeded record: with `SeedRecord = TRUE`, record 1 exists with value 1, and
+  the aggregate already counts it, as if a user saved it while the index was
+  readable. Without a record, every delta is zero and a double count cannot be
+  seen. A rebuild clears the seed delta with the rest of the index data.
+- Values are numbers stored as strings, as in the Lucene specs.
+
+### Properties checked
+
+- `AggregateMatches`: in every committed version, the aggregate equals the sum
+  of the values of the records the index covers: all of them when the index is
+  readable; the built ones while it builds; and, with tracking, the tracked
+  ones too. A record counted twice or not at all breaks it.
+- `BuildDataOnlyWhileBuilding`: a readable index has no range set and no tracking
+  table.
+- The `FDBTransaction` invariants, under `Base` names.
+
+### Run
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config OnlineIndexerCounting.cfg OnlineIndexerCounting.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `OnlineIndexerCounting.cfg` (1 indexer, 1 record, 4 transactions) | No error | 2,342,349 / 859,987, depth 61 |
+| `OnlineIndexerTracking.cfg` (the same, with tracking) | No error | 2,592,501 / 949,753, depth 66 |
+| `OnlineIndexerCountingTwoIndexers.cfg` (2 indexers) | No error | 5,183,125 / 1,914,064, depth 62 |
+
+Every config has four transactions and one record. Two records, or a fifth
+transaction, grow the search too much for an exhaustive run here. The
+witnesses and mutations need at most four.
+
+### Witnesses, mutations and safeguard checks
+
+| Config | Expected result |
+| --- | --- |
+| `OnlineIndexerCountingWitnessReadable.cfg` | Fails `NeverReadable`: the build finishes. |
+| `OnlineIndexerCountingWitnessWriteDuringBuild.cfg` | Fails `NoWriteDuringBuild`: a user write adds a delta while the index builds. |
+| `OnlineIndexerCountingWitnessChunkConflict.cfg` | Fails `NoChunkConflictAbort`: a chunk aborts on a conflict. |
+| `OnlineIndexerTrackingWitnessTracking.cfg` | Fails `NoTracking`: a user write tracks a record. |
+| `OnlineIndexerCountingBugUserNoRangeSetConflict.cfg` | Fails `AggregateMatches`: a user write reads the range set at snapshot isolation, skips a record that a chunk then builds, and its change is never counted. |
+| `OnlineIndexerCountingBugChunkNoRecordConflict.cfg` | Fails `AggregateMatches`: a chunk scans at snapshot isolation with no read conflict. |
+| `OnlineIndexerCountingBugFinishNoRangeCheck.cfg` | Fails `AggregateMatches`: `markReadable` does not check the range set, so an unbuilt aggregate becomes readable. |
+| `OnlineIndexerCountingBugNoRangeSetNoHeartbeatConflict.cfg` | Fails `AggregateMatches`: two indexers both go on, and neither the range set nor the heartbeats are read with a conflict. Both chunks index the same record. |
+| `OnlineIndexerTrackingBugTrackedNotSkipped.cfg` | Fails `AggregateMatches`: a chunk indexes a record a user write already indexed and tracked, so it is counted twice. |
+| `OnlineIndexerCountingRelaxChunkRangeSetConflict.cfg` | Passes: a chunk reads the range set at snapshot isolation, but the heartbeat conflict still separates two chunks. |
+| `OnlineIndexerCountingRelaxHeartbeatConflict.cfg` | Passes: the heartbeats are read at snapshot isolation, but the chunk's read conflict on the range set still separates two chunks. |
+
+### What the checks show
+
+- **A counting index adds one more safeguard.** The user write's read of the
+  range set, the chunk's read conflict on its records, and the range set check
+  in `markIndexReadable` each break the aggregate when removed. The last two were
+  also needed in the idempotent model. The first has no counterpart there,
+  because a write-only idempotent index is maintained directly with no range
+  set read.
+- **Two chunks are kept apart twice.** Each chunk reads the whole range set and
+  the whole heartbeat range with a conflict. Either read alone stops two
+  indexers from indexing one record; only removing both double counts. The
+  Java code skips the heartbeat check in a mutual build (`allowMutual`), so
+  there the range set read is the only guard. Mutual builds are not modelled.
+- **With tracking, the chunk must skip tracked records.** Without the skip, a
+  record that a user write indexed and tracked is counted again by the chunk.
+
+### Limits
+
+- One record only: with two records the exhaustive search is too large here.
+  The conflict structure per record is the same, but a run with a user write
+  to one record while a chunk covers another is not checked.
+- Not modelled: the refusal to move between write-only states without
+  clearing, `WRITE_ONLY_WITH_QUEUE`, unique indexes, and the type stamp.
 
 ## gRPC session spec
 

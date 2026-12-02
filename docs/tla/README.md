@@ -808,3 +808,109 @@ simulation only.
 - Partition ids are `max id + 1` over the current partitions, so removing the
   highest partition and creating a new one reuses an id. `IdsConsistent` holds
   because the removal clears the directory in the same transaction.
+
+## Lucene write queue spec
+
+`LuceneWriteQueue.tla` models the pending write queue of a Lucene index on top
+of `FDBTransaction`. While a merge is under way, user writes are queued instead
+of written to the directory, and the merge drains the queue and clears its
+indicator. It follows `LuceneIndexMaintainer.writeDocument` and
+`deleteDocument`, `directory/PendingWriteQueue`, `FDBDirectoryWrapper.drainPendingQueue`
+and `clearOngoingMergeIndicatorIfQueueEmptyAsync`. The core
+`queue/PendingWritesQueue` used for `WRITE_ONLY_WITH_QUEUE` is a different
+queue and is not modelled.
+
+Keys:
+
+- `IND`: the ongoing-merge indicator.
+- `Q(t)`: the queue entry written by transaction `t`. The real key is a
+  versionstamp, so it is unique per commit and orders entries by commit order.
+- `SEG`: the directory's file list and id sequence, read and written by every
+  write into the directory.
+- `DOC`: the document in the Lucene directory. `REC`: the record.
+
+How the model follows the Java:
+
+- A user write reads the indicator with a read conflict. If it is set, the
+  write adds a queue entry and does not touch the directory. If not, it writes
+  the directory. Either way it saves the record in the same transaction.
+- The merger runs `mset` (write the indicator, commit), then a drain loop,
+  then `mclear`. Each drain transaction reads the queue at snapshot isolation,
+  applies the oldest entry to the directory, and clears the entry with a read
+  conflict on its key.
+- `mclear` reads the queue without snapshot. If any entry exists it throws,
+  and the merger goes back to drain. If the queue is empty it clears the
+  indicator.
+
+### Properties checked
+
+- `EffectiveMatchesRecord`: the directory with the queue replayed on top, as a
+  query sees it, equals the record in every committed version. No queued write
+  is lost, duplicated or reordered, and a drain never undoes a newer write.
+- `QueueImpliesIndicator`: a queue entry exists only while the indicator is
+  set, so someone will drain it.
+- `DirectWriteOnlyWhenQueueEmpty`: a user write goes straight to the directory
+  only when the queue is empty.
+- The `FDBTransaction` invariants, under `Base` names.
+
+### Modelling choices
+
+- One document, one merger, and up to two user writes. A write is a save or a
+  delete, and the queue entry carries the operation.
+- The merge itself is not modelled: the indicator window and the drain are.
+- The directory file lock and its lease are not modelled. In the Java the
+  merger sets the indicator, then takes the lock, and clears the indicator
+  before it releases the lock. A user write that sees no indicator while the
+  merger still holds the lock fails with `FDBDirectoryLockException`, which is
+  retried. That is an availability blip, not a safety problem, and it is not
+  covered here.
+- Partition counts, the queue size limit, the capacity check and the replay
+  writer for queries are not modelled. `PendingWritesQueueTooLargeException`
+  is not modelled.
+
+### Run
+
+Run from `docs/tla/`. Add `-metadir <temporary directory>` to keep the
+`states/` directory out of the source tree.
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config LuceneWriteQueue.cfg LuceneWriteQueue.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `LuceneWriteQueue.cfg` (5 transactions) | No error | 4,002,327 / 1,252,820, depth 57 |
+| `LuceneWriteQueueSnapshotDrainNoConflict.cfg` (the same, checking that no drain aborts) | No error | 4,002,327 / 1,252,820 |
+
+### Witnesses, mutations and checks
+
+| Config | Expected result |
+| --- | --- |
+| `LuceneWriteQueueWitnessEnqueue.cfg` | Fails `NoEnqueue`: a write is enqueued because a merge is under way. |
+| `LuceneWriteQueueWitnessDrained.cfg` | Fails `NoDrained`: a queued write is drained into the directory. |
+| `LuceneWriteQueueWitnessIndicatorCleared.cfg` | Fails `NoIndicatorCleared`: the indicator is cleared after the drain. |
+| `LuceneWriteQueueWitnessClearRetry.cfg` | Fails `NoClearRetry`: the clear finds the queue not empty and the merger drains again. |
+| `LuceneWriteQueueWitnessWriterConflict.cfg` | Fails `NoWriterConflictAbort`: a user write aborts on a conflict. |
+| `LuceneWriteQueueSerializableDrainConflict.cfg` | Fails `NoDrainConflictAbort`: with a serializable drain read, an enqueue aborts the drain. This is the problem #4380 fixed. Safety still holds; the drain only retries. |
+| `LuceneWriteQueueBugIndicatorSnapshot.cfg` | Fails: a user write reads the indicator at snapshot isolation, so a direct write overtakes queued entries. |
+| `LuceneWriteQueueBugClearNoQueueCheck.cfg` | Fails: the indicator is cleared without checking the queue, so entries are stranded. |
+| `LuceneWriteQueueBugClearSnapshotCheck.cfg` | Fails: the empty-queue check reads at snapshot isolation, so a late enqueue does not conflict with the clear and its entry is stranded. |
+| `LuceneWriteQueueBugDrainNewestFirst.cfg` | Fails `EffectiveMatchesRecord`: an older entry overwrites a newer one. |
+
+The three structural mutations also fail `EffectiveMatchesRecord` alone, so
+each one produces a wrong query result, not only a failed structural check.
+
+### What the checks show
+
+- The queue is safe because of three conflicts. The user write's serializable
+  read of the indicator conflicts with the merger's set and clear of it. The
+  merger's non-snapshot read of the queue conflicts with a late enqueue. The
+  drain's read conflict on the entry it clears stops two drainers from applying
+  one entry. Removing the first two lets a write overtake or be stranded behind
+  the queue; each is caught.
+- Drain reads the queue at snapshot isolation, so enqueues never abort it.
+  Enqueues never conflict with each other, because every entry has its own
+  versionstamp key.
+- Entries must drain oldest first. The queue order is commit order, which the
+  model reads from the history of the store.

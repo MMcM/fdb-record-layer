@@ -584,3 +584,107 @@ and shows which check catches it.
   the range set is already complete, so with the mutation
   `OnlineIndexerBugFinishNoRangeCheck.cfg` only the external `markReadable`
   caller produces a wrong result.
+
+## gRPC session spec
+
+`GrpcSession.tla` models the transactional (autoCommit off) session between the
+Relational JDBC client and server over one gRPC stream. It does not use
+`FDBTransaction`: the embedded commit is abstracted as "succeeds or fails".
+
+It follows these classes:
+
+- Client: `JDBCRelationalConnection` (`setAutoCommit`, `execute`, `commit`,
+  `rollback`, `setSchema`, `close`) and `StatefulServerConnection`
+  (`sendRequest`, the response queue, the 30 second timeout).
+- Server: `TransactionRequestHandler` (`onNext`, `onError`, `onCompleted`),
+  `TransactionalToken`, and the transactional methods of `FRL`
+  (`createTransactionalToken`, `transactionalCommit`, `enableAutoCommit`,
+  `transactionalClose`).
+- The embedded connection (`EmbeddedRelationalConnection`): commit and
+  rollback need an active transaction, `setAutoCommit(true)` commits it, and
+  `close` rolls it back.
+
+SQL errors come back as response payload and keep the stream open. A
+`RuntimeException` ends the stream. A client timeout closes the stream with an
+error.
+
+### Properties checked
+
+- `AckedCommitDurable`: every write the client was told committed is in the
+  database.
+- `RolledBackAbsent`: no write the client was told rolled back is in the
+  database.
+- `NoPhantomCommit`: only writes whose transaction the client asked to commit
+  are committed. A closed stream rolls back and never commits.
+- `CleanClose`: a closed handler holds no token and no transaction.
+- `SchemaConsistency` and `NoMismatch`: see the candidate issues below.
+
+### Corrections to the first scan
+
+The first scan of this code listed two risks. Neither holds in the current
+code:
+
+- A commit with a null token does not throw a `NullPointerException`.
+  `FRL.assertValidToken` rejects it with a `SQLException` ("Transaction was not
+  initialized"), which is returned to the client as payload.
+- An expired token does not silently start a new transaction in the middle of a
+  session. `TransactionalToken.expired()` is true only after `close()`, and
+  `close()` runs only when the stream ends (`onError`, `onCompleted`). The
+  `transactionalToken.expired()` branch in `TransactionRequestHandler` is
+  faithful in the model and unreachable.
+
+### Candidate issues
+
+These are found in the model and are not confirmed against a running server.
+Each needs a test.
+
+- **A schema change after the first statement is not applied.**
+  `JDBCRelationalConnection.setSchema` only sets a client field.
+  `TransactionRequestHandler` reads the request's database and schema only in
+  `createTransactionalToken`, when the first statement of the session arrives.
+  `FRL.executeInternal` does not reapply it. After `setSchema` in autoCommit=off
+  mode, later statements in the same stream still run against the first schema.
+  `GrpcSessionSchemaChange.cfg` shows it as a `SchemaConsistency` violation.
+  The main configs do not change the schema.
+- **Two threads sharing one connection can swap responses.**
+  `StatefulServerConnection.sendRequest` is not synchronized, and the response
+  queue pairs a response with a request by order only. If two threads each have
+  a request outstanding, the thread that polls first takes the first response,
+  which may belong to the other thread. `GrpcSessionTwoThreads.cfg` shows it as
+  a `NoMismatch` violation. It matters only if one connection is used by
+  several threads at once.
+
+### Run
+
+Run from `docs/tla/`. Add `-metadir <temporary directory>` to keep the
+`states/` directory out of the source tree.
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config GrpcSession.cfg GrpcSession.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `GrpcSession.cfg` (1 thread, 2 writes) | No error | 7,601 / 3,619, depth 24 |
+| `GrpcSessionLarge.cfg` (1 thread, 3 writes, 8 requests) | No error | 61,432 / 28,342, depth 30 |
+
+### Reachability witnesses, mutations and candidate issues
+
+These configs are expected to fail.
+
+| Config | Expected failure |
+| --- | --- |
+| `GrpcSessionWitnessAckedCommit.cfg` | `NothingAcked`: the client is told a commit succeeded. |
+| `GrpcSessionWitnessAckedRollback.cfg` | `NoRollbackAcked`: the client is told a rollback succeeded. |
+| `GrpcSessionWitnessCommitFailure.cfg` | `NoCommitFailure`: a server commit fails and the client gets an error. |
+| `GrpcSessionWitnessUnknownCommit.cfg` | `NoUnknownCommit`: the server commits work the client asked to commit, but the client was never told. |
+| `GrpcSessionBugCloseCommits.cfg` | `NoPhantomCommit`: closing the token commits the open transaction instead of rolling it back. |
+| `GrpcSessionBugEnableAutoCommitSkipsCommit.cfg` | `AckedCommitDurable`: enabling autoCommit does not commit, so acknowledged work is lost. |
+| `GrpcSessionSchemaChange.cfg` | `SchemaConsistency`: the candidate issue above. |
+| `GrpcSessionTwoThreads.cfg` | `NoMismatch`: the candidate issue above. |
+
+`NoUnknownCommit` is not a bug. When a client times out or the stream breaks
+while a commit request is in flight, the client cannot tell whether the commit
+happened. This is the usual unknown-result case, and the model shows it is
+reachable in this protocol.

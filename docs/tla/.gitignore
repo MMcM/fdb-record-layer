@@ -1,0 +1,4 @@
+# TLC output: the states directory and the trace specs TLC writes on an
+# error or a deadlock.
+states/
+*_TTrace_*

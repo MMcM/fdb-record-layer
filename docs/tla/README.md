@@ -1,0 +1,316 @@
+# TLA+ specifications: FDB transaction model
+
+TLA+ specifications that model FoundationDB transaction semantics (read versions,
+conflict detection, commit versions). Later specs for the Record Layer protocol
+build on this model via `INSTANCE FDBTransaction`.
+
+A commit with no writes always succeeds, gets no commit version, and never
+conflicts, matching a read-only transaction in real FDB. A commit whose only
+writes are explicit write-conflict keys (`AddWriteConflict`, no value change)
+still gets a commit version, since it can still conflict with other
+transactions.
+
+Keys are ordered by the `KeyOrder` constant, a sequence listing every key once.
+`RangeRead` and `SnapshotRangeRead` read a range `[lo, hi]`, closed over the
+tracked keys. This corresponds to FDB's half-open `[begin, end)`, where `end`
+is the key after `hi` in `KeyOrder` (or the end of the key space for the last
+key). `RangeRead` adds every key in `[lo, hi]` to the read-conflict set.
+`ClearRange` clears a range and adds every key in it to the write-conflict
+set, corresponding to FDB's `clear_range` over the equivalent half-open
+range. `AddReadConflict` and `AddWriteConflict` add a range to the read- or
+write-conflict set with no read or write, matching FDB's
+`addReadConflictRange`/`addReadConflictKey` and `addWriteConflictRange`.
+
+Each transaction's `Read`, `SnapshotRead`, and range reads record what they
+saw in the `observed` variable. `SnapshotConsistency` checks that recorded
+value against the stored snapshot at the transaction's read version, or
+against its own write buffer when the read was a read-your-write. This is
+what makes a wrong read version computation visible to TLC: see "Properties
+checked" below.
+
+## Prerequisites
+
+- JDK 21 (already required to build this repository). The counts in this
+  file were recorded with AppleJDK-21.0.9.10.1.
+- `tla2tools.jar`, the TLA+ tools distribution that provides the TLC model
+  checker. The counts in this file were recorded with TLC2 Version
+  2026.11.28.004411 (rev: 40a7882); a different TLC version can produce
+  different state counts for the same model, even with no error found.
+
+## Install the TLA+ tools
+
+Download `tla2tools.jar` from the TLA+ project's GitHub releases. Do not commit it to
+this repository; the repository's root `.gitignore` already excludes `*.jar`.
+
+```sh
+curl -L -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+```
+
+That URL always resolves to the newest release, so a re-download later can pick
+up a different TLC version than the one that produced the counts in this file.
+To pin the version these counts were recorded with, download a specific
+release tag's asset instead of `latest`, for example
+`https://github.com/tlaplus/tlaplus/releases/download/<tag>/tla2tools.jar`;
+find the tag matching TLC2 Version 2026.11.28.004411 (rev: 40a7882) on the
+project's releases page.
+
+Verify the download runs under the repository's required JDK, and check which
+TLC version it provides:
+
+```sh
+java -cp tla2tools.jar tlc2.TLC -help
+java -cp tla2tools.jar tlc2.TLC   # first line of the error output is the version banner
+```
+
+## Run TLC
+
+```sh
+java -XX:+UseParallelGC -Xmx<RAM>g -cp tla2tools.jar tlc2.TLC \
+    -workers auto -config FDBTransaction.cfg FDBTransaction.tla
+```
+
+Set `<RAM>` to the heap size TLC may use; TLC's own guidance scales this with the
+expected state count. `-workers auto` uses all available cores for the search.
+
+Each whole-model `.cfg` file below declares `Keys`, `Values`, and `Txns` as
+set expressions (for example `Keys = {k1, k2}`); TLC builds the model values
+`k1`, `k2`, and so on straight from those sets, and `SYMMETRY` still accepts
+them. Named scenario `.cfg` files (see "Named scenario tests" below) keep
+individual `k1 = k1`-style lines instead, since their scripts name specific
+keys and transactions directly, not just inside a set. Each of the five
+whole-model `.cfg` files also binds `KeyOrder` with `KeyOrder <- AnyKeyOrder`:
+TLC's `.cfg` syntax has no literal for a sequence, so the config points to
+an operator defined in `FDBTransaction.tla` instead; `AnyKeyOrder` picks
+some fixed order, since these configs check properties that hold under any
+order. A named scenario `.cfg` file binds `KeyOrder` to its own fixed order
+instead (see "Named scenario tests" below), since its script names
+specific keys. Every exhaustive config sets `CHECK_DEADLOCK FALSE`: a
+transaction commits at most once, since
+`Commit` makes "committed" terminal, so every run ends in a terminal state
+once each transaction has committed or aborted, and that terminal state is
+not a deadlock to report.
+
+### Properties checked
+
+- `TypeOK` — every variable holds a value of its declared shape.
+- `MonotonicVersions` — `store` always holds exactly one more version than
+  `history` has commits.
+- `NoLostUpdate` — two commits from the same read version never both read
+  and write the same key.
+- `HistoryReplaysWrites` — the store equals the commit history replayed, one
+  write set at a time, in commit-version order. This checks that `store` is
+  built correctly from `history`; it does not check `HasConflict` (see
+  `SerializableHistory`, next).
+- `SerializableHistory` — the commit history is serializable in
+  commit-version order: every commit's read set (including range reads and
+  explicit read conflicts) saw the value its read version held, undisturbed
+  by any commit that landed between that read version and the commit's own
+  position. Unlike `HistoryReplaysWrites`, this reads `readVersion` and
+  `readSet`, so a `HasConflict` that misses a real conflict shows up here as
+  a violation, not just as a wrong `store`. Confirmed by temporarily
+  weakening `HasConflict` to ignore the read set: TLC then finds a
+  `SerializableHistory` counterexample (two transactions reading and writing
+  the same key with no abort); reverted afterward.
+- `SnapshotConsistency` — every value a `Read`, `SnapshotRead`, or range read
+  recorded in `observed` matches `store` at the transaction's read version,
+  or its own write buffer when the read was a read-your-write. Confirmed by
+  temporarily changing `ReadValue` to read `store[Len(store)]` instead of
+  `store[txn[t].readVersion]`: TLC then finds a `SnapshotConsistency`
+  counterexample (a transaction's read reflects a commit that happened after
+  its read version); reverted afterward.
+- `StoreIsAppendOnly` — a committed version, once appended, never changes.
+  This is an action property (a property of successive states, not of one
+  state), so it is checked only by `FDBTransactionAppendOnly.cfg` and
+  `FDBTransactionSimulate.cfg`; TLC's `SYMMETRY` reduction is unsound for
+  action properties, so a config checking it must omit `SYMMETRY`.
+- `CommitsAtMostOnce` — a transaction id appears in `history` at most once,
+  checking the module header's claim that a transaction commits only once.
+  Confirmed by temporarily letting `Commit` fire again on an already
+  "committed" transaction: TLC then finds a `CommitsAtMostOnce`
+  counterexample; reverted afterward.
+
+### Exhaustive and simulation configs
+
+TLC's parallel search can report a different depth, and sometimes a
+different generated-state count, from one run to the next, even with the
+same distinct-state count; the figures below are from one run of each
+config.
+
+- `FDBTransaction.cfg` — the default, exhaustive check. Small constants (two
+  transactions, two keys, one value) and `SYMMETRY Perms`, which lets TLC
+  treat permutations of `Txns` as equivalent and skip the redundant states.
+  `Keys` is excluded from `Perms`: `KeyOrder` fixes their order, so
+  permuting `Keys` is not a symmetry once a range action's result depends on
+  which key comes first. `Values` is excluded from `Perms` too, since this
+  config declares only one value, and permuting a single-element set is a
+  no-op; a config with more than one value uses `PermsAndValues` instead
+  (see `Perms` in `FDBTransaction.tla`, and `FDBTransactionLarge.cfg`
+  below). Including the one-element `Values` here would make no difference:
+  TLC accepts a single-element symmetry set silently, and `SYMMETRY
+  PermsAndValues` gives the same state counts as `SYMMETRY Perms` does on
+  this config (confirmed by rerunning with `PermsAndValues`). TLC's "less
+  than two elements" warning fires only when that single-element set is
+  declared as its own standalone symmetry set, not when combined into
+  `PermsAndValues`. Checks every property above except `StoreIsAppendOnly`.
+  Result: 9,187,203 states generated, 903,187 distinct, depth 19, no error
+  found. (Before `observed` existed, this was 318,063 states generated,
+  22,807 distinct, depth 16: `SnapshotRead` and `SnapshotRangeRead` used to
+  be pure stutter steps with no effect on the state, so TLC collapsed them
+  into the state already reached; now they record what was read, so each
+  one reaches a genuinely new state. Dropping the `Read`, `SnapshotRead`,
+  and `Clear` disjuncts from `Next` cut generated states further, since the
+  range actions with `lo = hi` already reached every state those three
+  point actions did; distinct states are unchanged.)
+- `FDBTransactionAppendOnly.cfg` — checks `StoreIsAppendOnly` with the same
+  small constants, but no `SYMMETRY` (see "Properties checked" above), plus
+  every other property. Result: 18,352,353 states generated, 1,805,446
+  distinct, depth 20, no error found. (Before `observed`: 631,299 states
+  generated, 45,457 distinct, depth 16; same cause as `FDBTransaction.cfg`.
+  Dropping `Read`, `SnapshotRead`, and `Clear` from `Next` cut generated
+  states further, for the same reason as `FDBTransaction.cfg`; distinct
+  states are unchanged.)
+- `FDBTransactionLarge.cfg` — an exhaustive check with one more value than
+  `FDBTransaction.cfg` declares (two transactions, two keys, two values).
+  `SYMMETRY PermsAndValues` covers `Txns` and `Values`; `Values` is sound to
+  permute here, unlike `Keys` (see `Perms` in `FDBTransaction.tla`).
+  `BoundedAborts` is kept. Result: 20,516,223 states generated, 1,796,527
+  distinct, depth 19, no error found; run time varies by machine — this run
+  took 35 seconds.
+
+  This does not reach the target three-transaction, two-key, two-value
+  model: a third transaction made the state space too large to
+  finish exhaustively within the 15-minute budget. Two separate attempts
+  were tried and stopped at the 15-minute mark, both still growing: three
+  transactions with two keys and two values reached 459,710,564 states
+  generated, 43,931,548 distinct, with 32,518,874 states still on the queue
+  and growing at around 2.7 million distinct states per minute; dropping
+  back to one value (three transactions, two keys, one value) reached
+  419,972,840 states generated, 36,935,342 distinct, with 24,200,426 still
+  on the queue, growing at a similar rate. Neither is a usable bound — both
+  were still expanding, not converging, when stopped. `FDBTransactionLarge.cfg`
+  above is the largest exhaustive check that finished within the budget;
+  the full three-transaction, two-key, two-value model is checked only by
+  simulation, via `FDBTransactionSimulate.cfg` below.
+- `FDBTransactionExplicitConflicts.cfg` — checks `AddReadConflict` and
+  `AddWriteConflict` exhaustively, via `SpecWithExplicitConflicts` rather than
+  `Spec`. These two actions are not folded into the main `Next`/`Spec`: doing
+  so would change what `FDBTransaction.cfg` and `FDBTransactionAppendOnly.cfg`
+  explore, so they get this separate config and spec formula instead, and the
+  two main configs' state counts above are unaffected by these actions.
+  Small constants (two transactions, two keys, one value),
+  `SYMMETRY Perms`. Result: 283,110,403 states generated, 18,685,145
+  distinct, depth 20, no error found, in 9 minutes 37 seconds (under the
+  15-minute budget).
+- `FDBTransactionSimulate.cfg` — larger constants (three transactions, two
+  keys, two values) for random simulation, not exhaustive search, bounded
+  by `CONSTRAINT BoundedAborts` the same as the exhaustive configs. This is
+  the only config that reaches the target three-transaction, two-key,
+  two-value model, and it covers that model only by simulation,
+  not exhaustively (see `FDBTransactionLarge.cfg` above). Run it with:
+
+  ```sh
+  java -XX:+UseParallelGC -Xmx<RAM>g -cp tla2tools.jar tlc2.TLC \
+      -workers auto -simulate -depth 30 \
+      -config FDBTransactionSimulate.cfg FDBTransaction.tla
+  ```
+
+  `-simulate` checks random traces rather than the full state graph, so it
+  gives no state-count guarantee and is not meant to replace the exhaustive
+  checks above. A roughly 2-minute run, stopped with `SIGTERM`, checked
+  70,333,960 states across 2,439,342 traces with no error found; a
+  different run reports a different count, since simulation picks traces
+  at random. (Before `observed` existed: 185,095,835 states across
+  6,285,915 traces in the same 2 minutes; each step now does more work, so
+  simulation covers fewer states per minute.)
+
+`FDBTransaction.cfg`, `FDBTransactionAppendOnly.cfg`, `FDBTransactionLarge.cfg`,
+`FDBTransactionExplicitConflicts.cfg`, and `FDBTransactionSimulate.cfg` also
+bound `Retry` with `CONSTRAINT BoundedAborts`, which stops TLC from
+exploring past two aborts per trace.
+
+## Named scenario tests
+
+`FDBTransactionTests.tla` pins each scenario to a fixed script of
+`FDBTransaction` actions, run deterministically with a step counter,
+and checks the scripted outcome with an invariant guarded by `step = <final
+step>`. Every scenario's `Spec` starts from the same `TestInit` (the model's
+`Init` with `step = 0`). Because a guarded invariant holds vacuously if the
+script never reaches its final step, each scenario's `Spec` also adds weak
+fairness (`WF_TestVars(<scenario>Next)`) over its own script, and each config
+adds a `PROPERTY <scenario>ReachesEnd` checking `<>(step = <final step>)`;
+see "Scenarios reach their final step" below. Each two-key scenario's config
+binds `KeyOrder` with `KeyOrder <- KeyOrderDef`, an operator in
+`FDBTransactionTests.tla` fixing `k1` before `k2`, since these scripts name
+specific keys and need a known order; the three-key `RangeBoundsConflict`
+and `RangeBoundsLowerConflict` scenarios bind it to `KeyOrderDef3` instead,
+fixing `k1`, then `k2`, then `k3`. Each scenario has its own `.cfg` file,
+run the same way as above, for example:
+
+```sh
+java -XX:+UseParallelGC -Xmx<RAM>g -cp tla2tools.jar tlc2.TLC \
+    -workers auto -config FDBTransactionTestsLostUpdate.cfg FDBTransactionTests.tla
+```
+
+| Config | Scenario | Result |
+| --- | --- | --- |
+| `FDBTransactionTestsLostUpdate.cfg` | Two transactions read and write the same key from the same read version; the second commit must be rejected. | 9 states, no error. |
+| `FDBTransactionTestsReadOnlyCommit.cfg` | A transaction with no writes commits after a concurrent transaction commits a conflicting write to a key it read; the read-only commit still succeeds and adds no new store version. | 7 states, no error. |
+| `FDBTransactionTestsWriteSkewNormalReads.cfg` | Each transaction's normal read key is the other's write key; the second commit must be rejected. | 9 states, no error. |
+| `FDBTransactionTestsWriteSkewSnapshotReads.cfg` | The same script, but with snapshot reads; both commits succeed, since a snapshot read adds no conflict. | 9 states, no error. |
+| `FDBTransactionTestsBlindWrites.cfg` | Two transactions write disjoint keys with no reads; both commits succeed. | 7 states, no error. |
+| `FDBTransactionTestsReadYourWrites.cfg` | A read after a write on the same key records what the write buffered, not the stored snapshot. | 4 states, no error. |
+| `FDBTransactionTestsClearKey.cfg` | A point clear removes a key's value; the final store shows the key Absent. A read right after the clear, in the same transaction, sees Absent through the observed map, and a clear followed by a write to another key, in the same transaction, keeps the write. | 11 states, no error. |
+| `FDBTransactionTestsAbortedNoTrace.cfg` | An abort after a write leaves the store and the commit history unchanged. A second transaction then begins, reads the aborted key (seeing the pre-abort value), and commits its own write; only that commit shows up in the final store and history. | 8 states, no error. |
+| `FDBTransactionTestsRangeReadConflict.cfg` | A range read covers a key it never names in a point read; a write to that key still conflicts with it. | 8 states, no error. |
+| `FDBTransactionTestsRangeBoundsConflict.cfg` | A range read's bound excludes a key just outside it and includes the key at its upper edge: a retaken range read on `[k1, k2]` conflicts with a write to `k2` but not with a write to `k3`. | 15 states, no error. |
+| `FDBTransactionTestsRangeBoundsLowerConflict.cfg` | The same check at the range's lower edge: a retaken range read on `[k2, k3]` conflicts with a write to `k2` but not with a write to `k1`. | 15 states, no error. |
+| `FDBTransactionTestsClearRangeConflict.cfg` | A range clear covers a key it never names in a point clear; an earlier read of that key still conflicts with it. | 8 states, no error. |
+| `FDBTransactionTestsSnapshotRangeRead.cfg` | The same script as `RangeReadConflict`, but with a snapshot range read; it adds no conflict, so both commits succeed, unlike the point-conflicting `RangeReadConflict` scenario above. | 8 states, no error. |
+| `FDBTransactionTestsAddReadConflict.cfg` | A transaction adds a read conflict on a key with `AddReadConflict`, never reading it; a write to that key still conflicts with it, the same as `RangeReadConflict` above. | 8 states, no error. |
+| `FDBTransactionTestsAddWriteConflict.cfg` | A transaction marks a key as a write conflict with `AddWriteConflict`, never changing its value; an earlier reader still conflicts with it, and the key's stored value is unchanged. | 8 states, no error. |
+
+Each scripted trace ends in a terminal state with no action enabled, so every
+config also sets `CHECK_DEADLOCK FALSE`.
+
+### Scenarios reach their final step
+
+A guarded invariant such as `LostUpdateExpected` (`step = 8 => ...`) holds
+vacuously if TLC's exploration never reaches `step = 8` — for example if a
+scripted action were disabled or dropped, the trace would stop early and the
+invariant would report no error, hiding the gap. Each scenario's `Spec`
+therefore adds `WF_TestVars(<scenario>Next)`, weak fairness over its own
+script: since exactly one scripted action is enabled at each step, fairness
+forces TLC to keep taking it until the script's last step, where no action
+remains enabled. Each config then adds `PROPERTY <scenario>ReachesEnd`, a
+temporal property of the form `<>(step = <final step>)`, which TLC checks
+against the full state graph and reports as a violation if the final step is
+never reached. Confirmed by temporarily disabling the last scripted action in
+`LostUpdateNext` and running `FDBTransactionTestsLostUpdate.cfg`: TLC then
+reports "Temporal property LostUpdateReachesEnd was violated"; reverted
+afterward. This check adds no states to any scenario's result above.
+
+## Mapping to the FDB and Record Layer API
+
+`Next` explores only the range form of each read and clear; `Read`,
+`SnapshotRead`, and `Clear` stay defined for the named scenario scripts
+above, which call them directly. The table below still maps each one, since
+every operator has a real API counterpart.
+
+An application reaches these actions through `FDBRecordContext`, the Record
+Layer's wrapper around the FDB Java binding's `Transaction`.
+
+| Model action | FDB / Record Layer API |
+| --- | --- |
+| `Begin(t)` | `FDBDatabase.openContext()` opens an `FDBRecordContext`; its read version comes from `FDBRecordContext.getReadVersion()`/`setReadVersion(long)`, wrapping `Transaction.getReadVersion()`/`setReadVersion(long)`. |
+| `Read(t, k)` | `Transaction.get`, reached through the non-snapshot view `FDBRecordContext.readTransaction(false)`; adds a read conflict on `k`. |
+| `SnapshotRead(t, k)` | `Transaction.get` on the snapshot view from `FDBRecordContext.readTransaction(true)` (`Transaction.snapshot()`); adds no read conflict. |
+| `RangeRead(t, lo, hi)` | `Transaction.getRange` on the non-snapshot view; adds a read-conflict range over the half-open range corresponding to `[lo, hi]`. |
+| `SnapshotRangeRead(t, lo, hi)` | `Transaction.getRange` on the snapshot view; adds no conflict. |
+| `Write(t, k, v)` | `Transaction.set`, reached through `FDBRecordContext.ensureActive().set(key, value)`; buffered locally until commit. |
+| `Clear(t, k)` | `FDBRecordContext.clear(byte[])`, wrapping `Transaction.clear(byte[])`. |
+| `ClearRange(t, lo, hi)` | `FDBRecordContext.clear(Range)`, wrapping `Transaction.clear(Range)`; adds a write-conflict range over the half-open range corresponding to `[lo, hi]`, matching FDB's `clear_range`. |
+| `AddReadConflict(t, lo, hi)` | `Transaction.addReadConflictRange`/`addReadConflictKey`, used directly (e.g. `BunchedMap`, `RangeSet`) and through `FDBRecordStoreBase`/`FDBRecordStore` (e.g. to protect an index range or the store-info key); adds a read conflict over the half-open range corresponding to `[lo, hi]` with no read. |
+| `AddWriteConflict(t, lo, hi)` | `Transaction.addWriteConflictRange`, used directly (e.g. `BunchedMap`, `TextIndexMaintainer`, `FDBRecordStoreBase`/`FDBRecordStore`); adds a write conflict over the half-open range corresponding to `[lo, hi]` with no value change. |
+| `Commit(t)` | `FDBRecordContext.commit()`/`commitAsync()`, wrapping `Transaction.commit()`; a conflict fails with `FDBError.NOT_COMMITTED`. |
+| `Abort(t)` | `FDBRecordContext.close()` with no commit, or `Transaction.cancel()`; discards the write buffer and read set. |
+| `Retry(t)` | The retry loop in `FDBDatabaseRunnerImpl`, driven by `FDBDatabase.run`/`runAsync`; opens a fresh `FDBRecordContext` for the next attempt. |

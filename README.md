@@ -15,3 +15,4 @@ The **FoundationDB Record Layer** is a Java library that provides a record-orien
 * [GitHub Issues](https://github.com/FoundationDB/fdb-record-layer/issues) — Our issue tracker for bugs and feature requests.
 * [foundationdb.org](https://www.foundationdb.org) — The main landing page of the FoundationDB project.
 * [FoundationDB Forums](https://forums.foundationdb.org/) — The home for discussion about the FoundationDB project.
+* [TLA+ Transaction Model](docs/tla/README.md) — A TLA+ model of FDB transactions, for specifying Record Layer protocols.

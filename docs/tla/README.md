@@ -481,3 +481,106 @@ structural check.
 | `StoreStateBugNoStampOnLockChange.cfg` | `StampBumped`, `WriteHonorsLock`: a lock change does not bump the stamp, so a cache entry keeps the old lock. |
 | `StoreStateBugCachedHeaderNoConflict.cfg` | `WriteHonorsLock`: a cache open adds no read conflict on the header, so a writer commits after a lock change. |
 | `StoreStateBugWriterNoIndexConflict.cfg` | `WriteMaintainsIndex`: a writer adds no read conflict on the index state, so it commits with a stale index decision. |
+
+## Online indexer spec
+
+`OnlineIndexer.tla` models a single-target online index build on top of
+`FDBTransaction`. A single-target build by records is
+`IndexingMultiTargetByRecords` with one target; there is no `IndexingByRecords`
+class. The model covers:
+
+- `OnlineIndexer.buildIndexAsync` and `IndexingBase`: the first transaction
+  (rebuild of a readable index, or continue of a write-only one), build chunks,
+  and `markIndexReadable`.
+- `IndexingHeartbeat`: each indexer writes its own heartbeat key and reads the
+  whole heartbeat range in every transaction.
+- `IndexingRangeSet`: one key per record marks it built.
+- User writes in a write-only index (`StandardIndexMaintainer.updateWhileWriteOnly`
+  for an idempotent index): the entry is maintained directly.
+- A caller of `OnlineIndexer.markReadable` outside any build.
+
+Each record has a value and an index entry; a record is indexed when its entry
+equals its value. Keys are the index state, one heartbeat per indexer, and per
+record a range set key, an entry and the record. A readable index has no state
+key, as in the store.
+
+### Properties checked
+
+- `ReadableImpliesIndexed`: when the index is readable, every record is
+  indexed. This is the headline property.
+- `BuiltImpliesIndexed`: while the build runs, every record the range set marks
+  built is indexed, in every committed version.
+- `BuiltOnlyWhileBuilding`: the range set is empty unless the index is
+  write-only.
+- The `FDBTransaction` invariants, under `Base` names.
+
+### Modelling choices
+
+- Heartbeat expiry is arbitrary. An indexer that finds another indexer's
+  heartbeat either stops (the heartbeat is live) or goes on (it expired). The
+  Java code compares against the client's wall clock; the model covers every
+  clock, including skew.
+- The index is idempotent: an entry is overwritten, never counted. Non-idempotent
+  indexes (the double-counting class of bug, #4405) need counters and a range
+  set check on user writes, and are not modelled.
+- A chunk scans the records with a read conflict (`ChunkRecordConflict`). The
+  Java code scans at snapshot isolation for an idempotent index and adds a read
+  conflict for each indexed record, which gives the same conflicts.
+- A chunk covers a run of unbuilt records from the first missing one, as far as
+  a nondeterministic limit allows.
+- Not modelled: the indexing type stamp, mismatch policies, the pending write
+  queue (`WRITE_ONLY_WITH_QUEUE`), the tracking table
+  (`WRITE_ONLY_WITH_TRACKING`), multi-target and mutual builds, unique indexes
+  (`READABLE_UNIQUE_PENDING`), throttling, merges, and the scrubber.
+- A run starts with a readable index and no records. Rebuild from disabled is
+  not modelled.
+
+### Run
+
+Run from `docs/tla/`. Add `-metadir <temporary directory>` to keep the
+`states/` directory out of the source tree.
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config OnlineIndexer.cfg OnlineIndexer.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `OnlineIndexer.cfg` (1 indexer, 2 records, 5 transactions) | No error | 8,828,318 / 2,949,421, depth 63 |
+| `OnlineIndexerTwoOneRecord.cfg` (2 indexers, 1 record, 5 transactions) | No error | 6,307,589 / 2,075,486, depth 72 |
+| `OnlineIndexerTwo.cfg` (2 indexers, 2 records, 6 transactions, simulation) | No error | 25,116,159 states over 456,049 traces in 2 minutes (`-simulate -depth 60`) |
+
+Two indexers with two records is not checked exhaustively; the simulation
+result is weaker evidence.
+
+### Reachability witnesses and mutations
+
+These configs are expected to fail. Each witness shows that an interleaving
+that matters is reachable. Each mutation removes one safeguard of the Java code
+and shows which check catches it.
+
+| Config | Expected failure |
+| --- | --- |
+| `OnlineIndexerWitnessReadable.cfg` | `NeverReadable`: the build finishes and the index becomes readable. |
+| `OnlineIndexerWitnessChunkConflict.cfg` | `NoChunkConflictAbort`: a build chunk aborts on a conflict. |
+| `OnlineIndexerWitnessWriterConflict.cfg` | `NoWriterConflictAbort`: a user write aborts on a conflict with the build. |
+| `OnlineIndexerWitnessLockedOut.cfg` | `NoIndexerLockedOut`: an indexer sees a live heartbeat of another and stops. |
+| `OnlineIndexerWitnessTwoIndexers.cfg` | `OnlyOneIndexerProgressed`: chunks of two indexers both commit. Uses one record; the search with two records does not reach it. |
+| `OnlineIndexerBugChunkNoRecordConflict.cfg` | `BuiltImpliesIndexed`: a chunk scans at snapshot isolation with no read conflict, so a user write after the scan leaves a stale entry in a built range. |
+| `OnlineIndexerBugFinishNoRangeCheck.cfg` | `ReadableImpliesIndexed`: `markReadable` does not check that the range set is complete, so an unbuilt index becomes readable. |
+| `OnlineIndexerBugWriterSkipsWriteOnly.cfg` | `BuiltImpliesIndexed`: a user write does not maintain a write-only index, so a record written after its range was built has a stale entry. |
+
+### What the checks show
+
+- With one or two indexers and arbitrary heartbeat expiry, a readable index is
+  always fully indexed. The heartbeat is not what keeps an idempotent index
+  correct: two indexers that both go on, because each treats the other's
+  heartbeat as expired, still produce a consistent index. The heartbeat avoids
+  wasted work. The conflicts on the state key, the range set and the scanned
+  records keep the index correct.
+- The range set check in `markIndexReadable` matters only for a caller outside
+  the build, such as `OnlineIndexer.markReadable`. After the build loop ends,
+  the range set is already complete, so with the mutation
+  `OnlineIndexerBugFinishNoRangeCheck.cfg` only the external `markReadable`
+  caller produces a wrong result.

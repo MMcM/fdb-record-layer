@@ -688,3 +688,123 @@ These configs are expected to fail.
 while a commit request is in flight, the client cannot tell whether the commit
 happened. This is the usual unknown-result case, and the model shows it is
 reachable in this protocol.
+
+## Lucene partitioning spec
+
+`LucenePartitioning.tla` models the partition metadata of a partitioned Lucene
+index on top of `FDBTransaction`: user saves and deletes, and rebalance
+transactions that split or remove partitions. It follows `LucenePartitioner`
+(`addToAndSavePartitionMetadata`, `decrementCountAndSave`,
+`assignPartitionInternal`, `processPartitionRebalancing`,
+`moveDocsFromPartition`, `removeEmptyPartition`) and
+`LuceneRepartitionPlanner.determineRepartitioningAction`.
+
+Keys:
+
+- `M(k)`: the partition metadata keyed by the partition's `from`. The value is
+  the partition id, `to` and the count. A partition key is the pair
+  (partitioning value, primary key); the model orders the pairs as one integer.
+- `L(p, d)`: document `d` in the Lucene directory of partition `p`.
+- `K(p)`: the directory lock and file id sequence of partition `p`. Every
+  writer of a partition reads and writes it.
+- `R(d)`: the record of document `d`.
+
+How the model follows the Java:
+
+- A save deletes the old copy (a read of all the partition metadata, a delete
+  from the old key's partition, a count decrement), then adds the new copy: a
+  limited reverse scan finds the partition with the largest `from` <= key, with
+  a read conflict only on the scanned range; with no such partition the oldest
+  is used, or the first is created. The count increments, `from` and `to` only
+  widen, and the metadata is re-keyed when `from` changes.
+- A rebalance reads all the partition metadata, picks a partition, and either
+  removes it (it is empty, has a neighbor, and its directory has no documents)
+  or, if its count is over the high watermark, moves its oldest document to the
+  older neighbor if that has room, else to a new partition with id max + 1.
+- Values are strings built with `ToString`, because TLC cannot order tuples or
+  integers against the strings `Absent` and `Unwritten`.
+
+### Properties checked
+
+- `AtMostOnePartition`: a document is in at most one partition's directory.
+- `CountsMatch`: a partition's stored count equals the documents in its
+  directory.
+- `IdsConsistent`: partition ids are unique, and a directory with documents has
+  a partition. This also checks that removing a partition clears its directory.
+- `InRange` and `RangesDisjoint`: every document key lies in its partition's
+  `[from, to]`, and partition ranges do not overlap.
+- `IndexMatchesRecords`: the index holds exactly the records, one copy of each.
+- The `FDBTransaction` invariants, under `Base` names.
+
+### Modelling choices
+
+- The low watermark is 0, as by default, so only the over-high-watermark split
+  and the empty-partition removal are modelled. The merge-into-neighbor actions
+  for a partition below the low watermark are not.
+- Rebalance moves one document at a time (a repartition document count of 1).
+- A delete decrements the count only when it finds the document. The
+  delete-by-query fallback, which does not decrement, is the mutation
+  `DeleteDecrements = FALSE`.
+- Not modelled: the pending write queue and the merge indicator, queries, the
+  partition selection for queries, and the merge scheduler.
+- Rebalance runs as one transaction with a single attempt, as in the Java; the
+  caller retries.
+
+### Run
+
+Run from `docs/tla/`. Add `-metadir <temporary directory>` to keep the
+`states/` directory out of the source tree.
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config LucenePartitioning.cfg LucenePartitioning.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `LucenePartitioning.cfg` (2 documents, high watermark 1, 3 transactions) | No error | 338,101 / 147,753, depth 88 |
+| `LucenePartitioningRelaxRebalanceMeta.cfg` (4 transactions) | No error | 23,061,596 / 7,987,045, depth 110 |
+| `LucenePartitioningLarge.cfg` (5 transactions, simulation) | No error | 5,309,344 states over 60,891 traces in 100 seconds |
+| `LucenePartitioningThreeDocs.cfg` (3 documents, high watermark 2, simulation) | No error | 3,203,051 states over 36,042 traces in 100 seconds |
+
+The simulation configs use `-simulate -depth 150`. The three-document config is
+the one where rebalance can move a document into an older neighbor, so it is
+simulation only.
+
+### Witnesses, mutations and safeguard checks
+
+| Config | Expected result |
+| --- | --- |
+| `LucenePartitioningWitnessSplit.cfg` | Fails `NoSecondPartition`: a rebalance splits a partition. |
+| `LucenePartitioningWitnessRemove.cfg` | Fails `NoPartitionRemoved`: a rebalance removes an empty partition. Uses `ScriptName = "remove"`, a serial scenario, because the exhaustive search cannot reach a five-transaction run of about 80 steps. |
+| `LucenePartitioningWitnessSaveConflict.cfg` | Fails `NoSaveConflictAbort`: a save aborts on a conflict. |
+| `LucenePartitioningWitnessRebalanceConflict.cfg` | Fails `NoRebalanceConflictAbort`: a rebalance aborts on a conflict. Needs four transactions. |
+| `LucenePartitioningBugDeleteNoDecrement.cfg` | Fails `CountsMatch`: a delete does not decrement the count, so it drifts above the real count. |
+| `LucenePartitioningBugNoLockNoScanConflict.cfg` | Fails `CountsMatch`: with neither safeguard below, two inserts into one partition both read the old count. |
+| `LucenePartitioningRelaxScanConflict.cfg` | Passes: an insert looks up its partition without a read conflict. |
+| `LucenePartitioningRelaxLockConflict.cfg` | Passes: writers do not read the partition lock key. |
+| `LucenePartitioningRelaxRebalanceMeta.cfg` | Passes: rebalance reads the partition metadata at snapshot isolation. |
+
+### What the checks show
+
+- **Counts are protected twice.** Two writers of one partition conflict on the
+  partition's lock key, and they conflict on the partition metadata through the
+  insert's lookup. Either safeguard alone keeps the count right: the base
+  config and the two relaxed configs reach exactly the same states. Only
+  removing both loses an update. A change that drops one of them is safe for
+  now and removes the redundancy.
+- **Rebalance has a third safeguard.** It reads the documents of the partition
+  it changes with a conflict, and every writer of that partition writes them.
+  With the high watermark at 1, rebalance can only move a document to a new
+  partition, so rebalance and a writer meet only on the source partition. The
+  scenario where rebalance moves into a neighbor that a writer also changes
+  needs the three-document config, which is simulation only. The exhaustive
+  check does not cover it.
+- **Counts can drift when a delete does not find its document.** The mutation
+  shows what a missed decrement does. In the Java this is the delete-by-query
+  fallback of `deleteDocument`. `removeEmptyPartition` checks the real document
+  count before it removes a partition, which protects against removing a
+  partition that still holds documents.
+- Partition ids are `max id + 1` over the current partitions, so removing the
+  highest partition and creating a new one reuses an id. `IdsConsistent` holds
+  because the removal clears the directory in the same transaction.

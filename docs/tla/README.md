@@ -380,3 +380,104 @@ weakens the protocol and shows that a check can fail.
 | `SynchronizedSessionWitnessConflictAbort.cfg` | `NoWorkConflictAbort`: a work transaction aborts on a conflict. |
 | `SynchronizedSessionBugWorkSnapshotLock.cfg` | `WorkUnderLock`: work reads the lock with a snapshot read, so it adds no conflict and commits after a takeover. |
 | `SynchronizedSessionBugInitSnapshotLock.cfg` | `InitDecisionCurrent`: initialization reads the lock with a snapshot read, so two sessions can both take a free lock. |
+
+## Store state spec
+
+`StoreState.tla` models the store lock state, one index's state, and the
+store-state cache of `FDBRecordStore`, through `INSTANCE FDBTransaction`.
+Three kinds of transaction contend: a record writer (`saveRecord`), an index
+state change (`markIndexWriteOnly`, `markIndexDisabled`, `markIndexReadable`,
+unique-pending, and a rebuild), and a lock change (`setStoreLockStateAsync`,
+`clearStoreLockStateAsync`). Every program first opens the store, either from
+the database or from the cache (`checkVersion`).
+
+The model has five keys: the store header (`HeaderKey`, which holds the lock
+state), the index state (`IdxStateKey`), the meta-data version stamp
+(`StampKey`), a record (`RecKey`), and its index entry (`EntryKey`). An
+unlocked header and a readable index are the absent value, as in the store:
+a readable index has no state key.
+
+How the model follows the Java:
+
+- A database open reads the header with a read conflict (`loadStoreHeaderAsync`
+  at serializable isolation) and the index state at snapshot isolation.
+- A cache open reads the stamp at snapshot isolation. If it equals the stamp of
+  the cache entry, the open uses the entry and adds a read conflict on the
+  header (`FDBRecordStoreStateCacheEntry.handleCachedState`).
+- A writer calls `getIndexState`, which adds a read conflict on the index state
+  key, then `validateRecordUpdateAllowed`, then writes the record and the index
+  entry unless the index is disabled.
+- A change to a cacheable store bumps the stamp (`updateIndexState`,
+  `updateStoreHeaderAsync`). The stamp is a versionstamp, unique per commit, so
+  the model writes the transaction id.
+
+### Properties checked
+
+- `WriteHonorsLock`: a record writer commits only while the store is unlocked.
+- `WriteMaintainsIndex`: a record writer writes the index entry exactly when
+  the index is not disabled in the version it replaced.
+- `DataWritesHonorLock` and `EntriesOnlyWhenEnabled`: the same facts read from
+  the data alone.
+- `StampBumped`: every header or index state change of a cacheable store
+  changes the stamp.
+- `ViewCurrent`: what an open loaded, from the cache or the database, equals
+  the store at the transaction's read version.
+- The `FDBTransaction` invariants, under `Base` names.
+
+### Modelling choices
+
+- One index and one record. The index states are `READABLE`, `WRITE_ONLY`,
+  `DISABLED` and `READABLE_UNIQUE_PENDING`; `WRITE_ONLY_WITH_QUEUE` and
+  `WRITE_ONLY_WITH_TRACKING` are not modelled.
+- Marking an index readable needs it to be built. The model allows it from
+  write-only or unique-pending and refuses it from disabled. The index build
+  itself (the range set and the entries the indexer writes) is not modelled.
+- A fully locked store cannot be opened, except by a lock change, which stands
+  for opening with a matching bypass reason. Unknown and unspecified lock
+  states, format versions, store creation and cacheability changes are not
+  modelled. `Cacheable` is a constant.
+- The cache is one shared entry, validated by the meta-data version stamp, as
+  in `MetaDataVersionStampStoreStateCache`. Any database open may fill it,
+  with the stamp it read. `ReadVersionRecordStoreStateCache` validates by read
+  version instead and is not modelled. Real caches also expire entries by time.
+- In-process locking (`RecordStoreState.beginRead`) is not modelled.
+
+### Run
+
+Run from `docs/tla/`. Add `-metadir <temporary directory>` to keep the
+`states/` directory out of the source tree.
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config StoreState.cfg StoreState.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `StoreState.cfg` (3 transactions, cacheable store) | No error | 3,659,365 / 1,530,951, depth 56 |
+| `StoreStateNoCache.cfg` (3 transactions, store not cacheable) | No error | 658,635 / 280,217 |
+| `StoreStateLarge.cfg` (4 transactions, simulation) | No error | 75,321,992 states over 1,688,036 traces in 2 minutes (`-simulate -depth 40`) |
+
+The exhaustive 4-transaction run did not finish in 10 minutes. It had found 59
+million distinct states and the queue was still growing, so the 4-transaction
+check is simulation only.
+
+### Reachability witnesses and mutations
+
+These configs are expected to fail. Each witness shows that an interleaving
+that matters is reachable. Each mutation removes one safeguard of the Java
+code and shows which check catches it. The two stamp mutations were run with
+only the end-effect invariant (`WriteMaintainsIndex`, `WriteHonorsLock`) and
+still fail, so a missing stamp bump causes a wrong write, not only a failed
+structural check.
+
+| Config | Expected failure |
+| --- | --- |
+| `StoreStateWitnessCacheHit.cfg` | `NoCacheHit`: a transaction opens the store from the cache. |
+| `StoreStateWitnessWriterConflict.cfg` | `NoWriterConflictAbort`: a record writer aborts on a conflict. |
+| `StoreStateWitnessWriterLocked.cfg` | `NoWriterLocked`: a record writer is refused because of a lock. |
+| `StoreStateWitnessDisabledWrite.cfg` | `NoDisabledWrite`: a record writer commits while the index is disabled. |
+| `StoreStateBugNoStampOnIndexChange.cfg` | `StampBumped`, `WriteMaintainsIndex`: an index state change does not bump the stamp, so a cache entry keeps the old index state. |
+| `StoreStateBugNoStampOnLockChange.cfg` | `StampBumped`, `WriteHonorsLock`: a lock change does not bump the stamp, so a cache entry keeps the old lock. |
+| `StoreStateBugCachedHeaderNoConflict.cfg` | `WriteHonorsLock`: a cache open adds no read conflict on the header, so a writer commits after a lock change. |
+| `StoreStateBugWriterNoIndexConflict.cfg` | `WriteMaintainsIndex`: a writer adds no read conflict on the index state, so it commits with a stale index decision. |

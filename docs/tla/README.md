@@ -530,9 +530,10 @@ key, as in the store.
 - A chunk covers a run of unbuilt records from the first missing one, as far as
   a nondeterministic limit allows.
 - Not modelled: the indexing type stamp, mismatch policies, multi-target and
-  mutual builds, unique indexes (`READABLE_UNIQUE_PENDING`), throttling, merges,
-  and the scrubber. The queue state (`WRITE_ONLY_WITH_QUEUE`), and starting
-  states and rebuilds, are in "Online indexer: queue state and rebuilds" below.
+  mutual builds, throttling, merges, and the scrubber. The queue state
+  (`WRITE_ONLY_WITH_QUEUE`), and starting states and rebuilds, are in "Online
+  indexer: queue state and rebuilds" below. Unique indexes
+  (`READABLE_UNIQUE_PENDING`) are in "Online indexer: unique indexes".
 - A run starts with a readable index and no records.
 
 ### Run
@@ -678,8 +679,9 @@ witnesses and mutations need at most four.
   The conflict structure per record is the same, but a run with a user write
   to one record while a chunk covers another is not checked.
 - Not modelled: the refusal to move between write-only states without
-  clearing, unique indexes, and the type stamp. `WRITE_ONLY_WITH_QUEUE` is in
-  "Online indexer: queue state and rebuilds" below.
+  clearing, and the type stamp. `WRITE_ONLY_WITH_QUEUE` is in "Online indexer:
+  queue state and rebuilds" below, and unique indexes are in "Online indexer:
+  unique indexes".
 
 ## Online indexer: queue state and rebuilds
 
@@ -797,8 +799,117 @@ needs more steps than the exhaustive search can reach.
   transaction.
 - Not modelled: the queue size counter and limit, the default that disables the
   index when the queue is full (`DISABLE_INDEX_ON_PENDING_WRITE_QUEUE_OVERFLOW`),
-  `DELETE_WHERE` entries, the refusal reasons for the queue, unique indexes and
-  the type stamp.
+  `DELETE_WHERE` entries, the refusal reasons for the queue, and the type
+  stamp. Unique indexes are in "Online indexer: unique indexes" below.
+
+## Online indexer: unique indexes
+
+`OnlineIndexerUnique.tla` models the online build of a unique index and the
+`READABLE_UNIQUE_PENDING` state, over the idempotent index model. It follows
+`StandardIndexMaintainer.checkUniqueness`, `removeUniquenessViolationsAsync`,
+`FDBRecordStore.checkAndUpdateBuiltIndexState` and `IndexStateCommitCheck`.
+
+Keys: the index state, the heartbeat, a range set key and a record per record,
+`E(v, r)` the index entry of record `r` for value `v`, and `V(v, r)` the
+uniqueness violation of record `r` on value `v`. There are two records and two
+index values, so a duplicate needs both records on one value.
+
+How the model follows the Java:
+
+- A user write removes the old entry and adds the new one. Adding reads the
+  entries of the value with a serializable range read. A duplicate in a
+  readable or pending index throws, so the user write fails. In a write-only
+  index it records a violation for each of the two records and does not throw.
+- Removing an entry in a write-only or pending index also clears the record's
+  violation, then scans the value's violations with a serializable read. If one
+  is left, it is an orphan, and the whole value is cleared. In a pending index,
+  that also queues the commit check that makes the index readable when no
+  violation is left.
+- A chunk checks uniqueness the same way, and records violations in a
+  write-only index.
+- Marking readable needs a complete range set, then scans the violations. With
+  a violation it goes to `READABLE_UNIQUE_PENDING` if that is allowed, keeping
+  the range set and the violations, else it throws. With none, the state, the
+  range set and the heartbeat are cleared.
+- A rebuild clears the entries, the violations, the range set and the
+  heartbeat. A user write to a disabled index does nothing.
+
+### Properties checked
+
+- `UniqueWhenReadable`: a readable unique index has no violation, and no value
+  has two entries.
+- `ViolationsMatchDuplicates`: while the index builds, a record has a violation
+  on a value exactly when it shares the value with another record.
+- `BuiltImpliesIndexed`: the entries of a built record, and of every record in a
+  readable index, are exactly the entry for its value.
+- `PendingHasViolations`: a pending index has a violation, so resolving the last
+  one made the index readable.
+- `BuiltOnlyWhileBuilding` and `DisabledHasNoIndexData`.
+- The `FDBTransaction` invariants, under `Base` names.
+
+### Run
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config OnlineIndexerUnique.cfg OnlineIndexerUnique.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `OnlineIndexerUnique.cfg` (a disabled start, two user writes, 4 transactions) | No error | 7,341,756 / 3,036,899, depth 65 |
+| `OnlineIndexerUniqueDuplicateRecords.cfg` (records that already hold a duplicate) | No error | 9,560,133 / 3,857,689, depth 74 |
+| `OnlineIndexerUniqueNoPendingState.cfg` (pending not allowed) | No error | 9,560,131 / 3,857,687, depth 74 |
+| `OnlineIndexerUniqueContinueWriteOnly.cfg` (a write-only start that continues a build, records that hold a duplicate) | No error | 39,718,480 / 14,002,139, depth 87 |
+
+The witnesses of the pending state and of the automatic transition use a serial
+scenario (`ScriptName = "dup"`): the build, then the finish, then a delete. Each
+needs about 60 steps in order, which I did not search for exhaustively. The
+mutation `BugChunkNoUniquenessCheck` also fails `UniqueWhenReadable` alone, so
+the index really becomes readable with a duplicate.
+
+### Witnesses and mutations
+
+| Config | Expected result |
+| --- | --- |
+| `OnlineIndexerUniqueWitnessViolation.cfg` | Fails `NoViolation`: two writes give two records one value, and violations are recorded. |
+| `OnlineIndexerUniqueWitnessPending.cfg` | Fails `NeverPending`: a build over a duplicate goes to `READABLE_UNIQUE_PENDING`. A serial scenario. |
+| `OnlineIndexerUniqueWitnessAutoReadable.cfg` | Fails `NoAutoReadable`: deleting one duplicate makes the pending index readable. A serial scenario. |
+| `OnlineIndexerUniqueWitnessRejectedWrite.cfg` | Fails `NoRejectedWrite`: a duplicate write to a readable index is rejected. |
+| `OnlineIndexerUniqueWitnessReadable.cfg` | Fails `NeverReadableAfterBuild`: a build over distinct records finishes. |
+| `OnlineIndexerUniqueBugChunkNoUniquenessCheck.cfg` | Fails `ViolationsMatchDuplicates`: a chunk does not check uniqueness, so no violation is recorded. |
+| `OnlineIndexerUniqueBugUserScanSnapshot.cfg` | Fails `UniqueWhenReadable`: a user write reads the entries of its value at snapshot isolation, so two concurrent writes of one value both commit in a readable index. |
+| `OnlineIndexerUniqueBugFinishNoViolationScan.cfg` | Fails `UniqueWhenReadable`: marking readable does not look for violations, so an index with a duplicate becomes readable. |
+| `OnlineIndexerUniqueBugNoAutoReadable.cfg` | Fails `PendingHasViolations`: resolving the last violation does not make the index readable. This is the behavior before PR 4828. A serial scenario. |
+| `OnlineIndexerUniqueBugKeepOrphanViolation.cfg` | Fails `ViolationsMatchDuplicates`: removing a violation leaves the last orphan one. A serial scenario. |
+
+### What the checks show
+
+- **Uniqueness depends on one conflict.** A user write reads the entries of its
+  value with a serializable range read. Two concurrent writes of one value then
+  conflict. At snapshot isolation both commit, and a readable index holds a
+  duplicate. This is the only guard for a readable index.
+- **Marking readable must look for violations.** It is the only thing that keeps
+  an index with a duplicate from becoming readable. A chunk that does not record
+  violations defeats it, as the first mutation shows.
+- **The automatic transition holds.** In every run the model reaches,
+  a pending index has a violation, so resolving the last violation makes the
+  index readable. Without the commit check, the pending index would stay
+  pending with no violation.
+- **The orphan clear matters.** If removing a violation leaves the last orphan,
+  a record keeps a violation for a duplicate that is gone.
+- I found no bug in the Java.
+
+### Limits
+
+- Two records, so a group of three or more duplicates is not checked. The Java
+  records a violation pair for each other record, and clears a value only when
+  one violation is left.
+- A pending start, marking a pending index readable, and an index that stops
+  being unique are not modelled.
+- The queue state, the tracking state and non-idempotent unique indexes are not
+  combined with this model.
+- The commit check is a step at the end of the user write. In the Java it runs
+  at commit, after all of the transaction's writes.
 
 ## gRPC session spec
 

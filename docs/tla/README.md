@@ -529,8 +529,9 @@ key, as in the store.
   conflict for each indexed record, which gives the same conflicts.
 - A chunk covers a run of unbuilt records from the first missing one, as far as
   a nondeterministic limit allows.
-- Not modelled: the indexing type stamp, mismatch policies, multi-target and
-  mutual builds, throttling, merges, and the scrubber. The queue state
+- Not modelled: the indexing type stamp, mismatch policies, multi-target builds,
+  throttling, merges, and the scrubber. Mutual builds are in "Online indexer:
+  mutual indexing" below. The queue state
   (`WRITE_ONLY_WITH_QUEUE`), and starting states and rebuilds, are in "Online
   indexer: queue state and rebuilds" below. Unique indexes
   (`READABLE_UNIQUE_PENDING`) are in "Online indexer: unique indexes".
@@ -669,7 +670,8 @@ witnesses and mutations need at most four.
   the whole heartbeat range with a conflict. Either read alone stops two
   indexers from indexing one record; only removing both double counts. The
   Java code skips the heartbeat check in a mutual build (`allowMutual`), so
-  there the range set read is the only guard. Mutual builds are not modelled.
+  there the range set read is the only guard. Mutual builds are in "Online
+  indexer: mutual indexing" below.
 - **With tracking, the chunk must skip tracked records.** Without the skip, a
   record that a user write indexed and tracked is counted again by the chunk.
 
@@ -910,6 +912,108 @@ the index really becomes readable with a duplicate.
   combined with this model.
 - The commit check is a step at the end of the user write. In the Java it runs
   at commit, after all of the transaction's writes.
+
+## Online indexer: mutual indexing
+
+`OnlineIndexerMutual.tla` models a mutual build (`IndexingMutuallyByRecords`):
+several indexers build one index at once, each on fragments of the record key
+space that it chooses itself. The index is a counting aggregate, as in
+`OnlineIndexerCounting.tla`, so a record indexed twice is a double count.
+
+How the model follows the Java:
+
+- Each indexer computes its own fragment boundaries, and they are not
+  coordinated, so fragments of two indexers can overlap without being equal.
+  The model lets a chunk take any run of records as its fragment.
+- A chunk lists the missing ranges of the whole range set at snapshot isolation.
+  If nothing is missing, the scan is over. Otherwise it takes its fragment, reads
+  only the slice of the range set that the fragment covers
+  (`firstMissingRangeAsync(begin, end)`), indexes the first missing records of
+  the slice, adds one delta for them, and inserts their range into the range set
+  with `RangeSet.insertRange(requireEmpty)`, which reads that range with a
+  serializable conflict and writes it.
+- A chunk never reads the heartbeats. In a mutual build the heartbeat is only
+  written (`allowMutual`). A second indexer joins with an equal stamp and no
+  heartbeat check.
+- Every indexer that finds nothing missing calls `markIndexReadable`. A second
+  finisher finds the index readable and does nothing. A chunk that finds the
+  index already readable ends the build without an error
+  (`UnexpectedReadableException`, handled for mutual builds).
+- A conflict between two chunks makes the indexer jump to another fragment
+  (PR 2088). The jump is liveness, not safety, so the model only has the abort
+  and the retry.
+- User writes use the range set, as in the counting model.
+
+### Properties checked
+
+- `AggregateMatches`: in every committed version, the aggregate equals the sum
+  over the records the index covers: all of them when readable, the built ones
+  while it builds. A record counted twice or not at all breaks it.
+- `BuiltOnlyWhileBuilding`: the range set exists only while the index builds.
+- The `FDBTransaction` invariants, under `Base` names.
+
+### Run
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config OnlineIndexerMutual.cfg OnlineIndexerMutual.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `OnlineIndexerMutual.cfg` (two indexers, a write-only start with a record, 4 transactions) | No error | 163,401,650 / 60,324,633, depth 75; about 21 minutes |
+| `OnlineIndexerMutualRelaxSliceConflict.cfg` (3 transactions) | No error | 1,759,783 / 802,760, depth 63 |
+| `OnlineIndexerMutualRelaxInsertConflict.cfg` (3 transactions) | No error | 1,759,897 / 802,444, depth 63 |
+| `OnlineIndexerMutualReadableStart.cfg` (two indexers start from a readable index: both rebuild, or one rebuilds and the other joins; 4 transactions) | No error | 23,856,129 / 9,449,009, depth 65 |
+
+The witnesses and mutations use three transactions, which is enough for two
+concurrent chunks and one more.
+
+### Witnesses, mutations and safeguard checks
+
+| Config | Expected result |
+| --- | --- |
+| `OnlineIndexerMutualWitnessBothIndexersBuilt.cfg` | Fails `NoBothIndexersBuilt`: chunks of two indexers both build records. |
+| `OnlineIndexerMutualWitnessReadable.cfg` | Fails `NeverReadable`: a mutual build finishes. |
+| `OnlineIndexerMutualWitnessChunkConflict.cfg` | Fails `NoChunkConflictAbort`: a chunk aborts on a conflict with another indexer. |
+| `OnlineIndexerMutualWitnessEndedByReadable.cfg` | Fails `NoIndexerEndedByReadable`: one party marks the index readable, and an indexer finds it readable and ends its build without marking it. |
+| `OnlineIndexerMutualBugNoSliceNoInsertConflict.cfg` | Fails `AggregateMatches`: neither the slice read nor the insert read has a conflict, so two indexers index one record and add its value twice. |
+| `OnlineIndexerMutualBugUserNoRangeSetConflict.cfg` | Fails `AggregateMatches`: a user write reads the range set at snapshot isolation and skips a record a chunk then builds. |
+| `OnlineIndexerMutualBugChunkNoRecordConflict.cfg` | Fails `AggregateMatches`: a chunk scans at snapshot isolation with no read conflict. |
+| `OnlineIndexerMutualBugFinishNoRangeCheck.cfg` | Fails `AggregateMatches`: `markReadable` does not check the range set. |
+| `OnlineIndexerMutualRelaxSliceConflict.cfg` | Passes: the slice is read at snapshot isolation, and the insert read still separates two chunks. |
+| `OnlineIndexerMutualRelaxInsertConflict.cfg` | Passes: the insert has no read conflict, and the slice read still separates two chunks. |
+
+### What the checks show
+
+- **In a mutual build, two chunks are kept apart twice, by the range set alone.**
+  The chunk's read of its slice, and the insert's read of its range, each
+  conflict with the other indexer's insert whenever the two ranges overlap.
+  Either alone is enough, even when the fragments overlap only in part. Only
+  removing both double counts. A non-mutual build has a different second guard,
+  the read of the heartbeats; a mutual build has no heartbeat check, so both of
+  its guards are on the range set.
+- **The ignored result of `insertRanges` is not represented.** The Java ignores
+  the boolean that says the range to insert was not empty. In the model an
+  insert simply writes the range keys, and an overlap with another indexer is a
+  conflict, so the model does not test the case of a silent false result.
+- **Several indexers finish safely.** Marking readable twice, or a chunk that
+  finds the index readable, ends without error and without changing the index.
+- I found no bug in the Java.
+
+### Limits
+
+- Two records and two indexers. A fragment can be any run of the two records,
+  so fragments can be equal, nested or overlapping, but a larger key space is
+  not checked.
+- Fragments are not iterated in the Java's order (a prime step from a random
+  start, in three passes: full, any, recover). The model lets an indexer take any
+  fragment at each chunk, which includes every order. The third pass, which
+  throws, is not modelled.
+- The mutual build of an index that is not a counting aggregate, a unique index,
+  or one with tracking is not combined with this model.
+- The conversion of a by-records build to a mutual build
+  (`BY_RECORDS_TO_MUTUAL`) and the fallback to a records scan are not modelled.
 
 ## gRPC session spec
 

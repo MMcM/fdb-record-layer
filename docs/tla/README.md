@@ -529,11 +529,11 @@ key, as in the store.
   conflict for each indexed record, which gives the same conflicts.
 - A chunk covers a run of unbuilt records from the first missing one, as far as
   a nondeterministic limit allows.
-- Not modelled: the indexing type stamp, mismatch policies, the pending write
-  queue (`WRITE_ONLY_WITH_QUEUE`), multi-target and mutual builds, unique indexes
-  (`READABLE_UNIQUE_PENDING`), throttling, merges, and the scrubber.
-- A run starts with a readable index and no records. Rebuild from disabled is
-  not modelled.
+- Not modelled: the indexing type stamp, mismatch policies, multi-target and
+  mutual builds, unique indexes (`READABLE_UNIQUE_PENDING`), throttling, merges,
+  and the scrubber. The queue state (`WRITE_ONLY_WITH_QUEUE`), and starting
+  states and rebuilds, are in "Online indexer: queue state and rebuilds" below.
+- A run starts with a readable index and no records.
 
 ### Run
 
@@ -678,7 +678,127 @@ witnesses and mutations need at most four.
   The conflict structure per record is the same, but a run with a user write
   to one record while a chunk covers another is not checked.
 - Not modelled: the refusal to move between write-only states without
-  clearing, `WRITE_ONLY_WITH_QUEUE`, unique indexes, and the type stamp.
+  clearing, unique indexes, and the type stamp. `WRITE_ONLY_WITH_QUEUE` is in
+  "Online indexer: queue state and rebuilds" below.
+
+## Online indexer: queue state and rebuilds
+
+`OnlineIndexerQueue.tla` extends the idempotent online indexer model with the
+`WRITE_ONLY_WITH_QUEUE` state and with the starting states and rebuilds of
+`IndexingBase.handleStateAndDoBuildIndexAsync`. The queue is allowed only for
+an idempotent index (`isPendingWriteQueueAllowed`), so the index is idempotent.
+
+The queue follows `FDBRecordStore.updateSecondaryIndexes`,
+`IndexingPendingWriteQueue` and `queue/PendingWritesQueue`:
+
+- A user write in the queue state does not touch the index or the range set. It
+  reads the index state key with a conflict and writes a queue entry under a
+  unique key, so enqueues never conflict with each other.
+- A chunk reads the queue at snapshot isolation (`populateDrainRequiredIndexes`),
+  never applies it, and the indexer drains in separate transactions after the
+  chunk commits. Each drain transaction reads the queue at snapshot isolation,
+  applies the oldest entry directly, with no range set check, and clears the
+  entry with a read conflict on its key.
+- Marking readable reads the queue without snapshot. If it is not empty, it
+  throws and the indexer drains again. If it is empty, the state, the range
+  set, the queue and the heartbeats are cleared in the same transaction. The
+  class comment of the queue says it does not stop an enqueue that starts after
+  that commit; the index state does.
+
+The starting states and rebuilds follow the policy table in `IndexingBase`:
+
+- A readable index with the default policy is left alone. A disabled index is
+  rebuilt. A write-only index is continued, with a heartbeat check. With the
+  policy REBUILD, any state is rebuilt.
+- A rebuild writes the state key only if the state changes, then clears the
+  index entries, the range set, the queue and every indexer's heartbeat, then
+  writes its own heartbeat.
+- `markIndexDisabled` writes the state and clears all index data. A user write
+  to a disabled index does nothing.
+- A seeded record: with `SeedRecord = TRUE`, record 1 exists at the start, and
+  the index holds its entry if the index starts readable.
+
+### Properties checked
+
+- `ReadableImpliesIndexed`: a readable index is fully indexed and has no queue
+  entry left.
+- `BuiltImpliesIndexed`: while the index builds, every built record is indexed,
+  with the queue replayed on top of the entries, oldest entry first.
+- `QueueOnlyInQueueState`, `BuiltOnlyWhileBuilding` and
+  `DisabledHasNoIndexData`: the queue, the range set and the index entries
+  exist only in the states that allow them.
+- The `FDBTransaction` invariants, under `Base` names.
+
+### Run
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config OnlineIndexerQueue.cfg OnlineIndexerQueue.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `OnlineIndexerQueue.cfg` (readable start, rebuild into the queue state, 5 transactions) | No error | 6,630,864 / 2,116,430, depth 66 |
+| `OnlineIndexerQueueDisabledStart.cfg` (a disabled start, 5 transactions) | No error | 4,910,952 / 1,617,063, depth 66 |
+| `OnlineIndexerQueueDisableDuringBuild.cfg` (the index is disabled while it builds, 4 transactions) | No error | 1,225,049 / 470,257, depth 56 |
+| `OnlineIndexerQueueRebuildWhileActive.cfg` (two indexers, one rebuilds, 4 transactions) | No error | 1,901,177 / 793,400, depth 63 |
+
+The five-transaction version of `RebuildWhileActive` is too large to check
+exhaustively; a 100-second simulation of it ran 616,815 traces with no error.
+The witnesses and mutations use `IndexersStarted`, which starts each indexer
+after its first transaction, and a serial scenario (`ScriptName`) where a run
+needs more steps than the exhaustive search can reach.
+
+### Witnesses and mutations
+
+| Config | Expected result |
+| --- | --- |
+| `OnlineIndexerQueueWitnessEnqueue.cfg` | Fails `NoEnqueue`: a user write is enqueued. |
+| `OnlineIndexerQueueWitnessQueueDrained.cfg` | Fails `NoQueueDrained`: a queued write is drained. |
+| `OnlineIndexerQueueWitnessFinishQueueRetry.cfg` | Fails `NoFinishQueueRetry`: marking readable finds the queue not empty, and the indexer drains again. A serial scenario. |
+| `OnlineIndexerQueueWitnessRebuildPartlyBuilt.cfg` | Fails `NoRebuildOfPartlyBuilt`: a second indexer rebuilds a partly built index. |
+| `OnlineIndexerQueueWitnessDisabledBuild.cfg` | Fails `NoDisabledBuild`: a build starts from a disabled index. |
+| `OnlineIndexerQueueWitnessReadable.cfg` | Fails `NeverReadable`: a queue index build finishes. |
+| `OnlineIndexerQueueBugUserNoStateConflict.cfg` | Fails `ReadableImpliesIndexed`: a user write reads the index state at snapshot isolation, so its queue entry can land after the index became readable and is never applied. |
+| `OnlineIndexerQueueBugFinishNoQueueCheck.cfg` | Fails `ReadableImpliesIndexed`: marking readable does not check the queue, so a queued write is cleared with the queue and lost. |
+| `OnlineIndexerQueueBugDrainNewestFirst.cfg` | Fails `BuiltImpliesIndexed`: an older queue entry overwrites a newer one. |
+| `OnlineIndexerQueueBugRebuildKeepsRangeSet.cfg` | Fails `BuiltImpliesIndexed`: a rebuild clears the entries but not the range set, so records stay marked built with no entry. |
+| `OnlineIndexerQueueBugFinishNoRangeCheck.cfg` | Fails `ReadableImpliesIndexed`: marking readable does not check the range set, so a disabled index becomes readable with no entries. |
+
+### What the checks show
+
+- **The queue is safe because of three conflicts, as in the Lucene queue.** A
+  user write reads the index state with a conflict; the state change at marking
+  readable conflicts with it. Marking readable reads the queue without snapshot.
+  A drain clears an entry with a read conflict on its key. Removing the first
+  strands an entry after the index is readable; removing the second loses a
+  queued write when the queue is cleared; both are caught.
+- **The index state, not the queue, stops late enqueues.** This confirms the
+  comment in `PendingWritesQueue`. With a snapshot read of the state, a write
+  can enqueue after marking readable, and the entry is never applied.
+- **A rebuild while another indexer is running is safe.** All invariants hold
+  when a second indexer rebuilds while the first is running chunks. The rebuild
+  clears the range set and every heartbeat, and every chunk reads both with a
+  conflict, so a running chunk conflicts with the rebuild. The earlier scan found
+  that a rebuild erases a live indexer's heartbeat before it checks the
+  heartbeats. That does not matter here: the check cannot see the other
+  indexer after the clear, and the conflicts are what stop it. I did not test
+  a mutation that removes the chunk's conflicts during a rebuild.
+- **A rebuild must clear the range set.** Without it, records stay marked built
+  after their entries are gone.
+- **Marking readable must check the range set.** For a disabled index it is the
+  only thing that stops it from becoming readable with no entries
+  (`IndexNotBuiltException`).
+
+### Limits
+
+- One record, and an idempotent index only (the queue refuses anything else).
+- A drain transaction applies one entry. The Java batches many entries per
+  transaction.
+- Not modelled: the queue size counter and limit, the default that disables the
+  index when the queue is full (`DISABLE_INDEX_ON_PENDING_WRITE_QUEUE_OVERFLOW`),
+  `DELETE_WHERE` entries, the refusal reasons for the queue, unique indexes and
+  the type stamp.
 
 ## gRPC session spec
 

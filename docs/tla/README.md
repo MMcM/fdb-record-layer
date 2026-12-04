@@ -1259,6 +1259,123 @@ All configs use 5 transactions and two records.
   change of source index are not modelled.
 - No heartbeats, and no index data, so a double count is not checked here.
 
+## RangeSet spec
+
+`RangeSet.tla` models the `RangeSet` of `fdb-extensions`, which the online
+indexer uses as its range set. The online indexer specs treat it as one key for
+each record. This spec models the real structure and checks it as a data
+structure: an entry `begin -> end` for each stored range, and `insertRange`,
+`contains`, `missingRanges` and `clear` in concurrent transactions.
+
+How the model follows the Java:
+
+- The key space is a few points. A range is `[b, e)`. The entry of a range is the
+  key of its begin, and its value is the end.
+- `insertRange` adds a read conflict range over `[begin, end)`. It then reads, at
+  snapshot isolation, the last entry at or before `begin` and the entries that
+  begin inside the range. With `requireEmpty` it returns false if anything
+  overlaps; otherwise it writes one entry, and if the entry before it ends at
+  `begin`, it extends that entry and adds a read conflict on it. Without
+  `requireEmpty` it writes one entry for each gap, and returns whether it wrote.
+  Each write adds a write conflict range over the points it adds.
+- `contains` adds a read conflict on the one key, then reads the entry before it
+  at snapshot isolation. A snapshot check can add the conflict later
+  (`addReadConflictKey`).
+- `missingRanges` adds a read conflict range over `[begin, end)` and returns the
+  gaps, cut at the limit. The gap search is the same walk as the one in
+  `insertRange`, and the model uses one function for both, written from the
+  Java loops.
+- A reader that depends on an answer writes a key after it (`OK(t)`), so that
+  its commit is checked for conflicts. A read-only commit is never checked.
+- The chunk is the indexer's pattern: the first missing range of the whole key
+  space, then `insertRange(requireEmpty)` of a prefix of it, in one transaction.
+
+### Properties checked
+
+- `Disjoint`: the entries are valid and no two cover the same point.
+- `ResultCurrent`: the result of each committed transaction is the abstract
+  operation on the set of covered points at the version before its commit. This
+  holds for `contains`, for `missingRanges` (against a gap list computed from the
+  set alone), and for both kinds of `insertRange`.
+- `ReadOnlyInsertCurrent`: an insert that returns false wrote nothing, and its
+  answer is true at its read version.
+- `InsertEffect`: a commit adds its range to the covered points and changes
+  nothing else; reads change nothing.
+- `ChunkInsertsEmpty`: the range that a chunk inserts is empty when the chunk
+  commits.
+- The `FDBTransaction` invariants, under `Base` names.
+
+### Run
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config RangeSet.cfg RangeSet.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `RangeSet.cfg` (three points, three transactions) | No error | 7,560,207 / 3,387,573, depth 66; about 1 minute |
+| `RangeSetLimit1.cfg` (`missingRanges` limited to one gap) | No error | 7,560,207 / 3,387,573, depth 66 |
+| `RangeSetSnapshotThenConflict.cfg` (snapshot `contains`, then `addReadConflictKey`) | No error | 7,560,207 / 3,387,573, depth 66 |
+| `RangeSetRelaxConsolidateConflict.cfg` | No error | 7,560,207 / 3,387,573, depth 66 |
+| `RangeSetWithClear.cfg` (the set may be cleared) | No error | 8,161,194 / 3,681,026, depth 66 |
+| `RangeSetPoints4.cfg` (four points, three transactions) | No error | 29,368,738 / 13,226,106, depth 66; about 6 minutes |
+
+A run with four transactions did not finish in 13 minutes and is not included.
+
+### Witnesses and mutations
+
+| Config | Expected result |
+| --- | --- |
+| `RangeSetWitnessInsertRefused.cfg` | Fails `NoInsertRefused`: an insert with `requireEmpty` finds the range taken and returns false. |
+| `RangeSetWitnessConsolidation.cfg`, `RangeSetWitnessConsolidationByInsert.cfg` | Fail: a chunk, and a plain insert, extend the entry before them. |
+| `RangeSetWitnessAdjacentEntries.cfg` | Fails `NoAdjacentEntries`: two entries touch. |
+| `RangeSetWitnessTwoGaps.cfg` | Fails `NoTwoGaps`: one insert fills two gaps (four points). |
+| `RangeSetWitnessTruncatedMissing.cfg` | Fails `NoTruncatedMissing`: `missingRanges` returns fewer gaps than exist because of its limit. |
+| `RangeSetWitnessConflictAbort.cfg` | Fails `NoConflictAbort`: a transaction aborts on a conflict. |
+| `RangeSetWitnessClearWithEntries.cfg` | Fails `NoClearWithEntries`: a clear removes entries. |
+| `RangeSetBugContainsSnapshot.cfg` | Fails `ResultCurrent`: `contains` at snapshot isolation with no conflict added. |
+| `RangeSetBugInsertNoReadConflict.cfg` | Fails `ResultCurrent`: `insertRange` adds no read conflict range. |
+| `RangeSetBugInsertNoWriteConflict.cfg` | Fails `ResultCurrent`: `insertRange` adds no write conflict range. |
+| `RangeSetBugMissingNoConflict.cfg` | Fails `ResultCurrent`: `missingRanges` and the chunk add no read conflict range. |
+| `RangeSetRelaxConsolidateConflict.cfg` | Passes: see below. |
+
+### What the checks show
+
+- **The data structure is correct under concurrency, at this size.** Every
+  result equals the abstract operation at the commit version, the entries stay
+  disjoint, and an insert adds exactly its range.
+- **Each of the conflict ranges is required.** Removing the read conflict range
+  of `insertRange`, its write conflict range, the read conflict range of
+  `missingRanges`, or the conflict of `contains` gives a wrong answer in at least
+  one run. A snapshot `contains` is safe only if the conflict is added after it.
+- **The read conflict on the entry that a consolidating insert extends is not
+  needed.** Without it the state graph has the same number of states as with it,
+  which shows that it never causes an abort. The read conflict range over the
+  new range and the write conflict range already cover every reader of the
+  points that change. This is a redundant safeguard, and a cheap one.
+- **The set is not always in its smallest form.** Two entries can touch, for
+  example when two inserts run side by side. No result depends on this.
+- **A chunk never inserts into a range that is already built.** In the chunk's
+  own transaction the missing range and the insert are consistent, so the result
+  that the Java ignores is always true there. A false result needs the two reads
+  to come from different range sets, as in the multi-target model.
+- I found no bug in the Java.
+
+### Limits
+
+- Three or four points, three transactions. Real keys are byte strings, and an
+  insert there can begin or end at keys that do not exist in the model.
+- One operation in each transaction, except the chunk. A user write that checks
+  `contains` of several records, and an indexer that inserts several ranges, are
+  not combined.
+- `isEmpty` and `rep` are not modelled. `missingRanges` is checked for every pair of
+  bounds, with the limit 1 or no limit in separate configs.
+- The key checks (a key outside `[\x00, \xff)`) and the inverted range check are
+  not modelled.
+- The asynchronous reads are modelled as steps of one transaction. A read that
+  finishes after a write in the same transaction is not modelled.
+
 ## gRPC session spec
 
 `GrpcSession.tla` models the transactional (autoCommit off) session between the

@@ -529,8 +529,9 @@ key, as in the store.
   conflict for each indexed record, which gives the same conflicts.
 - A chunk covers a run of unbuilt records from the first missing one, as far as
   a nondeterministic limit allows.
-- Not modelled: the indexing type stamp, mismatch policies, multi-target builds,
-  throttling, merges, and the scrubber. Mutual builds are in "Online indexer:
+- Not modelled: the indexing type stamp, mismatch policies, throttling, merges, and
+  the scrubber. Multi-target builds are in "Online indexer: multi-target builds"
+  below. Mutual builds are in "Online indexer:
   mutual indexing" below. The queue state
   (`WRITE_ONLY_WITH_QUEUE`), and starting states and rebuilds, are in "Online
   indexer: queue state and rebuilds" below. Unique indexes
@@ -1014,6 +1015,121 @@ concurrent chunks and one more.
   or one with tracking is not combined with this model.
 - The conversion of a by-records build to a mutual build
   (`BY_RECORDS_TO_MUTUAL`) and the fallback to a records scan are not modelled.
+
+## Online indexer: multi-target builds
+
+`OnlineIndexerMultiTarget.tla` models a multi-target build
+(`IndexingMultiTargetByRecords`): one scan of the records builds two counting
+indexes at once. The first target, the one whose name sorts first, is the
+primary. Both indexes are counting aggregates, as in
+`OnlineIndexerCounting.tla`, so a record indexed twice is a double count.
+Target 2 covers all records, or only some of them (`Cover2`), as indexes on
+different record types do.
+
+How the model follows the Java:
+
+- The first transaction (`handleStateAndDoBuildIndexAsync`) reads both states.
+  Both readable: both are rebuilt in one transaction, so both states, both
+  aggregates and both range sets are reset together. Both write-only: the build
+  continues. Any other mix: `ValidationException`.
+- A chunk reads both states (`expectedIndexStatesOrThrow`). All readable or a
+  mix ends the build with an exception. It takes the next missing range from the
+  range set of the primary only, scans those records, and adds one delta to each
+  target that covers each record.
+- The chunk then inserts the range into each range set with
+  `insertRange(requireEmpty)`. The insert into the follower reads its range and
+  writes nothing if any part is already built. The Java ignores that result, and
+  the model does too, so the delta is added either way.
+- A user write maintains each target on its own: it reads that target's state
+  and, if the target is write-only, that target's range key for the record.
+- Marking readable is one transaction for each target, and they run in parallel.
+  A target that fails (the range set is not complete) does not stop the others.
+- The indexer process may stop and start again (`MaxRestarts`). It starts with
+  the first transaction. The model has no special case for a readable primary
+  with a write-only follower: that mix is an exception.
+
+### Properties checked
+
+- `AggregateMatches`: in every committed version, each aggregate equals the sum
+  over the records it covers: all when its index is readable, the built ones
+  while it builds.
+- `BuildDataOnlyWhileBuilding`: a range set exists only while its index builds.
+- The `FDBTransaction` invariants, under `Base` names.
+
+### Run
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config OnlineIndexerMultiTarget.cfg OnlineIndexerMultiTarget.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `OnlineIndexerMultiTarget.cfg` (one record, a seeded start, 5 transactions, one user write, one restart) | No error | 5,155,690 / 1,408,844, depth 71 |
+| `OnlineIndexerMultiTargetWide.cfg` (two records, both targets cover both, 4 transactions) | No error | 9,861,101 / 3,565,607, depth 70 |
+| `OnlineIndexerMultiTargetSubset.cfg` (two records, target 2 covers only record 2, 4 transactions) | No error | 9,861,101 / 3,565,607, depth 70 |
+| `OnlineIndexerMultiTargetRelaxChunkNoRangeSetConflict.cfg` | No error | 4,804,228 / 1,691,257, depth 65 |
+
+### Witnesses, mutations and safeguard checks
+
+| Config | Expected result |
+| --- | --- |
+| `OnlineIndexerMultiTargetWitnessBothReadable.cfg` | Fails `NeverBothReadable`: a build finishes. |
+| `OnlineIndexerMultiTargetWitnessPartialReadable.cfg` | Fails `NoPartialReadable`: one target is readable and the other is write-only. |
+| `OnlineIndexerMultiTargetWitnessRestartFailure.cfg` | Fails `NoRestartFailure`: after that state, a restarted build ends in its first transaction. |
+| `OnlineIndexerMultiTargetWitnessChunkConflict.cfg` | Fails `NoChunkConflictAbort`. |
+| `OnlineIndexerMultiTargetWitnessWriterConflict.cfg` | Fails `NoWriterConflictAbort`. |
+| `OnlineIndexerMultiTargetWitnessWriteDuringBuild.cfg` | Fails `NoWriteDuringBuild`: a user write maintains a write-only target. |
+| `OnlineIndexerMultiTargetWitnessSkippedFollowerInsert.cfg` | Fails `NoSkippedFollowerInsert`: a chunk inserts the primary range and skips the follower (skewed start only). |
+| `OnlineIndexerMultiTargetBugSkewedStart.cfg` | Fails `AggregateMatches`: see below. |
+| `OnlineIndexerMultiTargetBugFinishNoRangeCheck.cfg` | Fails `AggregateMatches`: marking readable skips the range set check. |
+| `OnlineIndexerMultiTargetBugChunkNoRecordConflict.cfg` | Fails `AggregateMatches`: the chunk scans at snapshot isolation. |
+| `OnlineIndexerMultiTargetBugUserNoRangeSetConflict.cfg` | Fails `AggregateMatches`: a user write reads a range set with no read conflict. |
+| `OnlineIndexerMultiTargetRelaxChunkNoRangeSetConflict.cfg` | Passes: the chunk reads the primary range set at snapshot isolation. |
+
+### What the checks show
+
+- **Targets stay equal only because their range sets move together.** The chunk
+  reads the primary's range set alone, and it adds the delta to the follower
+  even when the follower's insert is skipped. In the skewed start, the follower
+  has a range that the primary lacks, and the chunk counts those records in the
+  follower a second time. A build can reach this state only if the range sets of
+  the targets differ at the start. Every Java path that I read writes them
+  together, so I found no way to reach it. Only the state check and the stamp
+  check guard the start. The range set mismatch is found, at the earliest, when
+  marking readable (`IndexNotBuiltException`). The skewed start is a
+  hypothetical, not a reported bug.
+- **A user write needs its range set read conflict.** As in the mutual model,
+  without it a user write that saw a record unbuilt can commit after the chunk counted the old value,
+  and its change is lost.
+- **A multi-target build does not finish atomically.** Each target is marked
+  readable in its own transaction. If the process stops between them, one target
+  is readable and the other is write-only. A restart then fails in its first
+  transaction with a state mismatch. The Java handles a mix of readable and
+  write-only targets (`UnexpectedReadableException(false)`) only for mutual
+  builds. The build can be completed by calling `markReadable` for the
+  remaining target. This is a real gap in recovery, not a loss of data.
+- **The chunk read of the primary range set is redundant with one indexer.**
+  The model has no second indexer, so it does not show whether it is needed
+  with two.
+- I found no bug in the Java that causes a wrong index.
+
+### Limits
+
+- Two targets, one or two records, one indexer. Several indexers on a
+  multi-target build are not combined with this model. Heartbeats are not
+  modelled.
+- Both targets are counting indexes. Idempotent targets, tracking, queue,
+  unique, and synthetic targets are not combined with this model. One
+  non-idempotent target makes the whole scan serializable. The model shows only
+  that case.
+- A start with one target readable and one write-only, and the policy options
+  for it, are not modelled. The model fails on any mix. In the Java, a readable
+  primary can lead to marking readable instead.
+- The type stamp, and the refusal of a mismatched stamp, are not modelled.
+- `Subset` and `Wide` have equal state counts. A one-to-one map between their
+  states explains this, because a target's delta is determined by the rest of
+  the state. I did not check this further.
 
 ## gRPC session spec
 

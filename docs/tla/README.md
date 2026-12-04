@@ -529,8 +529,9 @@ key, as in the store.
   conflict for each indexed record, which gives the same conflicts.
 - A chunk covers a run of unbuilt records from the first missing one, as far as
   a nondeterministic limit allows.
-- Not modelled: the indexing type stamp, mismatch policies, throttling, merges, and
-  the scrubber. Multi-target builds are in "Online indexer: multi-target builds"
+- Not modelled: throttling, merges, and the scrubber. The indexing type stamp
+  and the mismatch policies are in "Online indexer: type stamp and mismatch
+  policies" below. Multi-target builds are in "Online indexer: multi-target builds"
   below. Mutual builds are in "Online indexer:
   mutual indexing" below. The queue state
   (`WRITE_ONLY_WITH_QUEUE`), and starting states and rebuilds, are in "Online
@@ -682,7 +683,8 @@ witnesses and mutations need at most four.
   The conflict structure per record is the same, but a run with a user write
   to one record while a chunk covers another is not checked.
 - Not modelled: the refusal to move between write-only states without
-  clearing, and the type stamp. `WRITE_ONLY_WITH_QUEUE` is in "Online indexer:
+  clearing. The type stamp is in "Online indexer: type stamp and mismatch
+  policies" below. `WRITE_ONLY_WITH_QUEUE` is in "Online indexer:
   queue state and rebuilds" below, and unique indexes are in "Online indexer:
   unique indexes".
 
@@ -1126,10 +1128,136 @@ java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
 - A start with one target readable and one write-only, and the policy options
   for it, are not modelled. The model fails on any mix. In the Java, a readable
   primary can lead to marking readable instead.
-- The type stamp, and the refusal of a mismatched stamp, are not modelled.
+- The type stamp is not combined with this model; see "Online indexer: type stamp
+  and mismatch policies".
 - `Subset` and `Wide` have equal state counts. A one-to-one map between their
   states explains this, because a target's delta is determined by the rest of
   the state. I did not check this further.
+
+## Online indexer: type stamp and mismatch policies
+
+`OnlineIndexerStamp.tla` models the indexing type stamp: a record saved with the
+range set that names the method of the build (`IndexBuildIndexingStamp`). It
+decides when a build may continue the ranges of an earlier build. The model has
+no index data. It has the index state, the stamp, and a range set whose built
+keys carry a kind: by records or mutual (`BR`), or by index (`BI`). The two
+kinds do not mix, because a by-index range is a range of the source index, not
+of the primary keys.
+
+How the model follows the Java:
+
+- Methods: `R` (by records), `M` (mutual) and `I` (by index). Two indexers each
+  ask for a method (`Meth1`, `Meth2`). A stamp has the method, and `!` when it is
+  blocked.
+- The first transaction (`setIndexingTypeOrThrow`). A readable index, or a
+  write-only index that the policy rebuilds, is cleared and gets the new stamp.
+  A write-only index is continued, and the saved stamp decides in the Java order:
+  equal (no change); blocked (throws unless the policy allows unblock); equal
+  but for the block (overwrite); an allowed conversion between by records and
+  mutual; the fallback overwrite, only if no range is built; otherwise
+  `PartlyBuiltException`. A missing stamp counts as by records: another method
+  may take it only if no range is built.
+- Each chunk reads the stamp with a conflict (`validateTypeStamp`) and compares
+  only the method. A missing stamp passes for a by-records chunk only. A blocked
+  stamp fails.
+- Marking readable does not check the stamp. It clears the state, the range set
+  and the stamp.
+- The catcher (`indexingCatcher`) handles `PartlyBuiltException` by
+  `ifMismatchPrevious`. `CONTINUE` falls back to a records scan once if the
+  saved method is by records, mutual or missing, and continues once with the
+  saved by-index build for a non-mutual by-records indexer. Each is tried once.
+  `REBUILD` relaunches with the policy `REBUILD` for a write-only index.
+  `ERROR` throws.
+- `blockIndexBuilds` and `unblockIndexBuilds` change only a stamp that exists.
+
+### Properties checked
+
+- `NoMixedRanges`: the range set never holds both kinds of ranges.
+- `StampMatchesRanges`: a stamp always names the kind of the ranges that exist.
+- `ChunkMatchesStamp`: a chunk that commits ran under a stamp of its own method
+  that was not blocked, at the version before its commit.
+- `BuildDataOnlyWhileBuilding`: the range set and the stamp exist only while the
+  index builds.
+- The `FDBTransaction` invariants, under `Base` names.
+
+### Run
+
+```sh
+java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
+    -workers auto -config OnlineIndexerStamp.cfg OnlineIndexerStamp.tla
+```
+
+| Config | Result | States generated / distinct |
+| --- | --- | --- |
+| `OnlineIndexerStamp.cfg` (readable start, by records and mutual) | No error | 1,068,806 / 368,043, depth 48 |
+| `OnlineIndexerStampPartlyBuiltByIndex.cfg` (by records and by index, `CONTINUE`) | No error | 817,702 / 271,200, depth 41 |
+| `OnlineIndexerStampPartlyBuiltByRecords.cfg` (by index and mutual) | No error | 1,313,341 / 429,152, depth 42 |
+| `OnlineIndexerStampLegacy.cfg` (write-only, a range built, no stamp) | No error | 347,987 / 115,225, depth 40 |
+| `OnlineIndexerStampNoConversion.cfg` | No error | 811,203 / 266,882, depth 41 |
+| `OnlineIndexerStampRebuild.cfg` (`REBUILD`) | No error | 867,768 / 290,663, depth 41 |
+| `OnlineIndexerStampError.cfg` (`ERROR`) | No error | 762,186 / 248,361, depth 41 |
+| `OnlineIndexerStampNoUnblock.cfg` | No error | 1,026,684 / 349,109, depth 48 |
+| `OnlineIndexerStampRelaxForceNoScanCheck.cfg` | No error | 848,512 / 283,257, depth 41 |
+
+All configs use 5 transactions and two records.
+
+### Witnesses and mutations
+
+| Config | Expected result |
+| --- | --- |
+| `OnlineIndexerStampWitnessFinished.cfg` | Fails `NeverFinished`: a build finishes. |
+| `OnlineIndexerStampWitnessPartlyBuilt.cfg` | Fails `NoPartlyBuilt`: a transaction raises a mismatch. |
+| `OnlineIndexerStampWitnessFallback.cfg` | Fails `NoFallback`: the catcher falls back to a records scan. |
+| `OnlineIndexerStampWitnessSourceRelaunch.cfg` | Fails `NoSourceRelaunch`: the catcher continues with the saved by-index build. |
+| `OnlineIndexerStampWitnessRebuildRelaunch.cfg` | Fails `NoRebuildRelaunch`: the catcher rebuilds. |
+| `OnlineIndexerStampWitnessConversion.cfg` | Fails `NoConversion`: a stamp changes from mutual to by records. |
+| `OnlineIndexerStampWitnessBlocked.cfg` | Fails `NoBlockedStamp`: a stamp is blocked. |
+| `OnlineIndexerStampWitnessChunkConflict.cfg` | Fails `NoChunkConflictAbort`: a chunk aborts on a conflict. |
+| `OnlineIndexerStampBugStampSnapshotRead.cfg` | Fails `ChunkMatchesStamp`: a chunk reads the stamp at snapshot isolation and commits after a block or a change. |
+| `OnlineIndexerStampBugChunkNoValidation.cfg` | Fails `ChunkMatchesStamp`: a chunk does not check the stamp. |
+| `OnlineIndexerStampBugSetupNoStampCheck.cfg` | Fails `StampMatchesRanges`: the first transaction overwrites the saved stamp unchecked. |
+| `OnlineIndexerStampBugLegacyAnyMethod.cfg` | Fails `StampMatchesRanges`: a write-only index with no stamp is continued by any method. |
+| `OnlineIndexerStampRelaxForceNoScanCheck.cfg` | Passes: see below. |
+
+### What the checks show
+
+- **The stamp read in a chunk is a required safeguard.** With a snapshot read,
+  a chunk that checked the stamp commits after the stamp was blocked or
+  changed. The stamp write touches no key that the chunk reads otherwise, so no
+  other conflict covers it. This is how a block takes effect on a running build.
+- **The check for a missing stamp is required.** A write-only index with no
+  stamp and a built range may be continued by a by-records method only. Without
+  the check, a by-index build continues over by-records ranges and the range set
+  holds both kinds.
+- **The check of the saved stamp in the first transaction is required.** Without
+  it, a build of another method overwrites the stamp of a partly built index.
+- **The "no range is built" check on the fallback overwrite is not needed for
+  these kinds.** The fallback runs only for a saved method of by records, mutual
+  or missing, and by records and mutual build the same kind of range. The check
+  would matter if the fallback could replace a by-index stamp. It cannot reach
+  one in the Java as I read it. This is a limit of the model, because the model
+  has no target lists (see below).
+- **Each catcher adjustment ends.** Fallback and by-index continuation are each
+  tried once, so a mismatch that no adjustment can fix ends the build with an
+  exception. I found no loop.
+- I found no bug in the Java.
+
+### Limits
+
+- Only the kind of range (by records or by index) is modelled, not the target
+  list of a multi-target or mutual stamp, nor the source index of a by-index
+  stamp. The conversion rules that depend on target lists (the same targets, or a
+  single target) are reduced to one switch, `AllowConversion`. The model cannot
+  show why `MULTI_TARGET_TO_SINGLE` needs the shapes the Java lists.
+- No user writes. The Java maintainer reads the stamp on each user write to a
+  write-only index and chooses by-records or by-index maintenance. A stamp that
+  changes between a user write and a chunk is not checked.
+- A block has no expiry. The Java treats an expired block as not blocked.
+- A block id is not modelled: any unblock removes the block.
+- The scrubber stamp (`SCRUB_REPAIR`) is not modelled.
+- The by-index build is only a different kind of range. Its source index and its
+  change of source index are not modelled.
+- No heartbeats, and no index data, so a double count is not checked here.
 
 ## gRPC session spec
 

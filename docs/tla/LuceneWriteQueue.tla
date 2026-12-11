@@ -179,8 +179,10 @@ WriterStep(t) ==
            /\ IF isDel THEN FDB!Clear(t, RecKey) ELSE FDB!Write(t, RecKey, t)
            /\ Fdb(t, "commit")
 
-\* mergeIndex sets the indicator in its own transaction and commits it before
-\* it starts to merge; user writes that read it afterwards enqueue.
+\* mergeIndex sets the indicator and commits it before it starts to merge; user
+\* writes that read it afterwards enqueue. In the Java the write is buffered in
+\* the agile context and commits with the file lock acquisition, which also
+\* reads and writes the lock key; the lock is not modelled.
 MergerSetStep(t) ==
     /\ pc[t] = "m_set"
     /\ FDB!Write(t, IndKey, "on")

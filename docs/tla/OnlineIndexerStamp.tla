@@ -16,6 +16,7 @@ CONSTANTS
     SetupChecksStamp,      \* whether the first transaction checks the saved stamp
     LegacyCheckScanned,    \* whether a missing stamp on a write-only index is accepted only if no range is built
     ForceChecksScanned,    \* whether the fallback overwrite is allowed only if no range is built
+    SourceUnusable,        \* whether a by-index chunk may find its source index unusable
     MaxAborts              \* TLC bound on aborts
 
 ASSUME
@@ -24,14 +25,15 @@ ASSUME
     /\ InitialState \in {"readable", "legacy", "partlyR", "partlyM", "partlyI"}
     /\ Mismatch \in {"continue", "rebuild", "error"}
     /\ {AllowConversion, AllowUnblock, StampReadConflict, ChunkValidates, SetupChecksStamp,
-        LegacyCheckScanned, ForceChecksScanned} \subseteq BOOLEAN
+        LegacyCheckScanned, ForceChecksScanned, SourceUnusable} \subseteq BOOLEAN
 
 VARIABLES store, history, txn, aborts, observed,  \* FDBTransaction state
           role,    \* role[t]: the program t runs: its kind, its indexer and its method
           pc,      \* pc[t]: the next step of t's program
           failed,  \* transactions that ended with an exception
           ix,      \* ix[i]: indexer i: phase, method, and what the catcher already tried
-          aux      \* aux[t]: values a program computed: the chunk record, and whether it hit a mismatch
+          aux      \* aux[t]: values a program computed: the chunk record, and whether it hit a
+                   \* mismatch or an unusable source index
 
 vars == <<store, history, txn, aborts, observed, role, pc, failed, ix, aux>>
 fdbVars == <<store, history, txn, aborts, observed>>
@@ -77,7 +79,7 @@ Progs ==
 
 IndexerKinds == {"t0", "chunk", "finish"}
 NoRole == [kind |-> "none", who |-> 0, m |-> "R"]
-NoAux == [lo |-> 0, pb |-> FALSE]
+NoAux == [lo |-> 0, pb |-> FALSE, us |-> FALSE]
 
 Phases == {"start", "chunking", "finishing", "done", "failed"}
 PcValues == {"idle", "done", "failed",
@@ -186,9 +188,11 @@ FailPlain(t) ==
     /\ UNCHANGED <<role, aux>>
 
 \* indexingCatcher for a PartlyBuiltException, by ifMismatchPrevious. CONTINUE
-\* falls back to a records scan once if the saved method is by records, mutual
-\* or unknown (a missing stamp counts as by records), and once continues with
-\* the saved by-index build. Otherwise the exception is thrown.
+\* falls back to a records scan if the saved method is by records, mutual or
+\* unknown (a missing stamp counts as by records), and continues with the saved
+\* by-index build if the indexer is by records. Both need that no fallback ran
+\* yet. Otherwise the exception is thrown. REBUILD has no such guard: the Java
+\* bounds it by INDEXING_ATTEMPTS_RECURSION_LIMIT, the model by Txns.
 AfterMismatch(i, saved) ==
     LET cur == ix[i]
     IN  CASE Mismatch = "error" -> [cur EXCEPT !.ph = "failed"]
@@ -196,7 +200,7 @@ AfterMismatch(i, saved) ==
           [] Mismatch = "continue" ->
                IF (saved = Absent \/ Base(saved) \in {"R", "M"}) /\ ~ cur.fb
                THEN [cur EXCEPT !.ph = "start", !.meth = "R", !.force = TRUE, !.fb = TRUE]
-               ELSE IF saved # Absent /\ Base(saved) = "I" /\ cur.meth = "R" /\ ~ cur.src
+               ELSE IF saved # Absent /\ Base(saved) = "I" /\ cur.meth = "R" /\ ~ cur.fb
                THEN [cur EXCEPT !.ph = "start", !.meth = "I", !.src = TRUE]
                ELSE [cur EXCEPT !.ph = "failed"]
 
@@ -206,6 +210,25 @@ Caught(t, saved) ==
     /\ Go(t, "failed")
     /\ ix' = [ix EXCEPT ![role[t].who] = AfterMismatch(role[t].who, saved)]
     /\ aux' = [aux EXCEPT ![t].pb = TRUE]
+    /\ UNCHANGED <<role>>
+
+\* indexingCatcher for an UnusableSourceIndexException of a by-index build. If
+\* the catcher had switched to the saved stamp's source index, it rebuilds by
+\* the requested method. Otherwise it falls back to a records scan, once.
+AfterUnusable(i) ==
+    LET cur == ix[i]
+    IN  IF cur.src
+        THEN [cur EXCEPT !.ph = "start", !.meth = Meth(i), !.src = FALSE, !.rb = TRUE]
+        ELSE IF ~ cur.fb
+        THEN [cur EXCEPT !.ph = "start", !.meth = "R", !.force = TRUE, !.fb = TRUE]
+        ELSE [cur EXCEPT !.ph = "failed"]
+
+Unusable(t) ==
+    /\ FDB!Abort(t)
+    /\ failed' = failed \cup {t}
+    /\ Go(t, "failed")
+    /\ ix' = [ix EXCEPT ![role[t].who] = AfterUnusable(role[t].who)]
+    /\ aux' = [aux EXCEPT ![t].us = TRUE]
     /\ UNCHANGED <<role>>
 
 NextPhase(t) ==
@@ -276,7 +299,8 @@ T0Step(t) ==
 -----------------------------------------------------------------------------
 \* A chunk (validateTypeStamp, then one record of the range set). The stamp is
 \* read with a conflict. Only the method is compared. A missing stamp passes
-\* only for a by-records chunk. A blocked stamp fails.
+\* only for a by-records chunk. A blocked stamp fails. With SourceUnusable, a
+\* by-index chunk may instead throw UnusableSourceIndexException.
 
 ChunkStep(t) ==
     LET m == role[t].m
@@ -288,6 +312,9 @@ ChunkStep(t) ==
                    \/ saved # Absent /\ Base(saved) # m
                    \/ Blocked(saved)
     IN  \/ /\ pc[t] = "c_state" /\ FDB!Read(t, SKey) /\ Fdb(t, "c_stamp")
+        \* validateSourceOrThrowEx: the source index is not usable, a check of
+        \* the metadata and of the source index state.
+        \/ pc[t] = "c_state" /\ m = "I" /\ SourceUnusable /\ Unusable(t)
         \/ /\ pc[t] = "c_stamp"
            /\ IF StampReadConflict THEN FDB!Read(t, KKey) ELSE FDB!SnapshotRead(t, KKey)
            /\ Fdb(t, "c_missing")
@@ -401,6 +428,14 @@ NoFallback == \A i \in Indexers : ~ ix[i].fb
 NoSourceRelaunch == \A i \in Indexers : ~ ix[i].src
 
 NoRebuildRelaunch == \A i \in Indexers : ~ ix[i].rb
+
+\* A source index was unusable, and the catcher fell back to a records scan
+\* (or, for NoUnusableRebuild, rebuilt by the requested method).
+NoUnusableFallback ==
+    \A t \in Txns : ~ (aux[t].us /\ ix[role[t].who].fb)
+
+NoUnusableRebuild ==
+    \A t \in Txns : ~ (aux[t].us /\ ix[role[t].who].rb)
 
 NeverFinished ==
     ~ \E v, w \in 1 .. Len(store) :

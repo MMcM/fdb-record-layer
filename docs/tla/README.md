@@ -10,6 +10,22 @@ writes are explicit write-conflict keys (`AddWriteConflict`, no value change)
 still gets a commit version, since it can still conflict with other
 transactions.
 
+A writing commit can also end with an unknown result, FDB's
+`commit_unknown_result` (error 1021). `CommitUnknownApplied` applies the
+commit (only when it has no conflict) and `CommitUnknownNotApplied` does not;
+`CommitUnknown` is either one. Both leave the transaction in status
+"unknown", from which `Retry` restarts it, as the Record Layer's runner does:
+`FDBDatabaseRunnerImpl` retries any `FDBException` whose `isRetryable()` is
+true, which includes the maybe-committed errors, and `FDBExceptions` maps a
+maybe-committed error to `FDBStoreMaybeCommittedException`, a subclass of the
+retriable `FDBStoreRetriableException`. So a retried body can commit twice.
+These actions are only in `SpecWithUnknownCommits`, not in `Next`/`Spec`, so
+`Spec` and every spec that instantiates this module never reach "unknown" and
+explore the same states as before. The model applies an unknown commit
+atomically, before the client sees the result; it has no commit still in
+flight after the client has retried. A read-only commit never gets an
+unknown result, since it never reaches the cluster.
+
 Keys are ordered by the `KeyOrder` constant, a sequence listing every key once.
 `RangeRead` and `SnapshotRangeRead` read a range `[lo, hi]`, closed over the
 tracked keys. This corresponds to FDB's half-open `[begin, end)`, where `end`
@@ -77,18 +93,19 @@ set expressions (for example `Keys = {k1, k2}`); TLC builds the model values
 `k1`, `k2`, and so on straight from those sets, and `SYMMETRY` still accepts
 them. Named scenario `.cfg` files (see "Named scenario tests" below) keep
 individual `k1 = k1`-style lines instead, since their scripts name specific
-keys and transactions directly, not just inside a set. Each of the five
+keys and transactions directly, not just inside a set. Each of the seven
 whole-model `.cfg` files also binds `KeyOrder` with `KeyOrder <- AnyKeyOrder`:
 TLC's `.cfg` syntax has no literal for a sequence, so the config points to
 an operator defined in `FDBTransaction.tla` instead; `AnyKeyOrder` picks
 some fixed order, since these configs check properties that hold under any
 order. A named scenario `.cfg` file binds `KeyOrder` to its own fixed order
 instead (see "Named scenario tests" below), since its script names
-specific keys. Every exhaustive config sets `CHECK_DEADLOCK FALSE`: a
-transaction commits at most once, since
+specific keys. Every exhaustive config sets `CHECK_DEADLOCK FALSE`: under
+`Spec`, a transaction commits at most once, since
 `Commit` makes "committed" terminal, so every run ends in a terminal state
 once each transaction has committed or aborted, and that terminal state is
-not a deadlock to report.
+not a deadlock to report. Under `SpecWithUnknownCommits`, runs still end,
+since every unknown result counts toward the abort bound.
 
 ### Properties checked
 
@@ -124,10 +141,14 @@ not a deadlock to report.
   `FDBTransactionSimulate.cfg`; TLC's `SYMMETRY` reduction is unsound for
   action properties, so a config checking it must omit `SYMMETRY`.
 - `CommitsAtMostOnce` — a transaction id appears in `history` at most once,
-  checking the module header's claim that a transaction commits only once.
-  Confirmed by temporarily letting `Commit` fire again on an already
-  "committed" transaction: TLC then finds a `CommitsAtMostOnce`
-  counterexample; reverted afterward.
+  checking the module header's claim that, under `Spec`, a transaction
+  commits only once. Confirmed by temporarily letting `Commit` fire again on
+  an already "committed" transaction: TLC then finds a `CommitsAtMostOnce`
+  counterexample; reverted afterward. It does not hold under
+  `SpecWithUnknownCommits`: `FDBTransactionWitnessDoubleCommit.cfg` below
+  finds a transaction whose unknown-result commit applied, then retried and
+  committed again. `FDBTransactionUnknownCommit.cfg` omits it and checks
+  every other invariant above.
 
 ### Exhaustive and simulation configs
 
@@ -201,6 +222,30 @@ config.
   `SYMMETRY Perms`. Result: 283,110,403 states generated, 18,685,145
   distinct, depth 20, no error found, in 9 minutes 37 seconds (under the
   15-minute budget).
+- `FDBTransactionUnknownCommit.cfg` — checks `CommitUnknown` exhaustively,
+  via `SpecWithUnknownCommits` rather than `Spec`, for the same reason
+  `FDBTransactionExplicitConflicts.cfg` has its own spec formula. Small
+  constants (two transactions, two keys, one value), `SYMMETRY Perms`.
+  Checks every invariant above except `CommitsAtMostOnce` (see "Properties
+  checked"): an applied unknown commit followed by a retry still leaves a
+  serializable history and consistent snapshots. Bounded by
+  `CONSTRAINT BoundedOneAbort` (at most one abort or unknown result per
+  trace) instead of `BoundedAborts`: an applied unknown commit adds a store
+  version and a retry is then a whole new transaction on top of it, so the
+  model grows much as a third transaction does. Under `BoundedAborts` the
+  run was stopped after about 15 minutes, still growing: 264,472,301 states
+  generated, 42,717,364 distinct, 27,187,750 on the queue. Under
+  `BoundedOneAbort`: 324,908,067 states generated, 23,298,958 distinct,
+  depth 21, no error found, in 23 minutes 31 seconds, on a machine shared
+  with other TLC runs; it should take less on an idle machine.
+- `FDBTransactionWitnessDoubleCommit.cfg` — a reachability witness, expected
+  to fail: `SpecWithUnknownCommits` with the same constants and bound, and
+  `INVARIANT CommitsAtMostOnce` only. TLC's counterexample is one
+  transaction alone: `Begin`, a write, `CommitUnknownApplied`, `Retry`, a
+  write, `Commit` (the exact actions vary from run to run with the parallel
+  search); a transaction whose unknown-result commit applied retries and
+  commits again. Result: `CommitsAtMostOnce` violated, after 53,545 states
+  generated, 16,387 distinct, in about one second.
 - `FDBTransactionSimulate.cfg` — larger constants (three transactions, two
   keys, two values) for random simulation, not exhaustive search, bounded
   by `CONSTRAINT BoundedAborts` the same as the exhaustive configs. This is
@@ -226,7 +271,9 @@ config.
 `FDBTransaction.cfg`, `FDBTransactionAppendOnly.cfg`, `FDBTransactionLarge.cfg`,
 `FDBTransactionExplicitConflicts.cfg`, and `FDBTransactionSimulate.cfg` also
 bound `Retry` with `CONSTRAINT BoundedAborts`, which stops TLC from
-exploring past two aborts per trace.
+exploring past two aborts per trace. `FDBTransactionUnknownCommit.cfg` and
+`FDBTransactionWitnessDoubleCommit.cfg` use `CONSTRAINT BoundedOneAbort`
+instead, which stops at one abort or unknown result per trace.
 
 ## Named scenario tests
 
@@ -268,6 +315,8 @@ java -XX:+UseParallelGC -Xmx<RAM>g -cp tla2tools.jar tlc2.TLC \
 | `FDBTransactionTestsSnapshotRangeRead.cfg` | The same script as `RangeReadConflict`, but with a snapshot range read; it adds no conflict, so both commits succeed, unlike the point-conflicting `RangeReadConflict` scenario above. | 8 states, no error. |
 | `FDBTransactionTestsAddReadConflict.cfg` | A transaction adds a read conflict on a key with `AddReadConflict`, never reading it; a write to that key still conflicts with it, the same as `RangeReadConflict` above. | 8 states, no error. |
 | `FDBTransactionTestsAddWriteConflict.cfg` | A transaction marks a key as a write conflict with `AddWriteConflict`, never changing its value; an earlier reader still conflicts with it, and the key's stored value is unchanged. | 8 states, no error. |
+| `FDBTransactionTestsUnknownCommitApplied.cfg` | A read-and-write commit applies but reports an unknown result; the retry reads the key again, sees its own first attempt's value, writes again, and commits, so the same transaction is in `history` twice and `CommitsAtMostOnce` is false. | 9 states, no error. |
+| `FDBTransactionTestsUnknownCommitNotApplied.cfg` | The same script, but the unknown-result commit did not apply; the retry sees the key still absent and commits once. | 9 states, no error. |
 
 Each scripted trace ends in a terminal state with no action enabled, so every
 config also sets `CHECK_DEADLOCK FALSE`.
@@ -310,10 +359,11 @@ Layer's wrapper around the FDB Java binding's `Transaction`.
 | `Clear(t, k)` | `FDBRecordContext.clear(byte[])`, wrapping `Transaction.clear(byte[])`. |
 | `ClearRange(t, lo, hi)` | `FDBRecordContext.clear(Range)`, wrapping `Transaction.clear(Range)`; adds a write-conflict range over the half-open range corresponding to `[lo, hi]`, matching FDB's `clear_range`. |
 | `AddReadConflict(t, lo, hi)` | `Transaction.addReadConflictRange`/`addReadConflictKey`, used directly (e.g. `BunchedMap`, `RangeSet`) and through `FDBRecordStoreBase`/`FDBRecordStore` (e.g. to protect an index range or the store-info key); adds a read conflict over the half-open range corresponding to `[lo, hi]` with no read. |
-| `AddWriteConflict(t, lo, hi)` | `Transaction.addWriteConflictRange`, used directly (e.g. `BunchedMap`, `TextIndexMaintainer`, `FDBRecordStoreBase`/`FDBRecordStore`); adds a write conflict over the half-open range corresponding to `[lo, hi]` with no value change. |
-| `Commit(t)` | `FDBRecordContext.commit()`/`commitAsync()`, wrapping `Transaction.commit()`; a conflict fails with `FDBError.NOT_COMMITTED`. |
+| `AddWriteConflict(t, lo, hi)` | `Transaction.addWriteConflictRange`/`addWriteConflictKey`, used directly (e.g. `BunchedMap`, `RangeSet`, `TextIndexMaintainer`, `FDBRecordStoreBase`/`FDBRecordStore`); adds a write conflict over the half-open range corresponding to `[lo, hi]` with no value change. |
+| `Commit(t)` | `FDBRecordContext.commit()`/`commitAsync()`, wrapping `Transaction.commit()`; a conflict fails with `FDBError.NOT_COMMITTED`, which the Record Layer surfaces as `FDBStoreTransactionConflictException`. `FDBRecordContext` first runs its commit checks (`runCommitChecks`), which can fail the commit before FDB sees it; `Abort` covers that. |
+| `CommitUnknown(t)` (`CommitUnknownApplied`, `CommitUnknownNotApplied`) | The same commit failing with `commit_unknown_result` (error 1021), for which `FDBException.isMaybeCommitted()` is true; `FDBExceptions.wrapException` maps it to `FDBStoreMaybeCommittedException`. Only in `SpecWithUnknownCommits`. |
 | `Abort(t)` | `FDBRecordContext.close()` with no commit, or `Transaction.cancel()`; discards the write buffer and read set. |
-| `Retry(t)` | The retry loop in `FDBDatabaseRunnerImpl`, driven by `FDBDatabase.run`/`runAsync`; opens a fresh `FDBRecordContext` for the next attempt. |
+| `Retry(t)` | The retry loop in `FDBDatabaseRunnerImpl`, driven by `FDBDatabase.run`/`runAsync`; opens a fresh `FDBRecordContext` for the next attempt. It retries after a conflict and, since `FDBException.isRetryable()` covers maybe-committed errors, after an unknown result too. |
 
 ## Synchronized session spec
 
@@ -324,6 +374,13 @@ runs one program: initialize (`initializeSessionAsync`), work (`checkLockAsync`,
 the work, `updateLockSessionLeaseEndTime`), `releaseLock`, or `endAnySession`.
 A conflict abort is retried, as in `FDBDatabaseRunnerImpl`. A
 `SynchronizedSessionLockedException` ends the session.
+
+The online indexer no longer uses this class: `setUseSynchronizedSession` is a
+no-op, and indexers exclude each other through `IndexingHeartbeat`, which the
+online indexer specs below model. `IndexingHeartbeat` still throws
+`SynchronizedSessionLockedException` for backward compatibility. Outside its
+own classes, `SynchronizedSessionRunner` has no production caller in this
+repository, so this spec covers a library API.
 
 The model has three keys: `LockKey` and `LeaseKey` (the lock subspace, cleared
 together) and `DataKey` (written by the guarded work). Several work
@@ -351,6 +408,22 @@ transactions of one session can run at the same time, as in the Java runner.
   difference does not change any check above.
 - Not modelled: `checkActiveSessionExists`, liveness (a session eventually
   gets the lock), and lease length.
+- Not modelled: `SynchronizedSessionRunner.openContext`, which returns a
+  context with no lock check, so work done through it is not protected; only
+  `run` and `runAsync` wrap the work in `checkLockAsync`. `close` does not
+  release the lock; the lock expires with its lease.
+- The commit result is always known. With `commit_unknown_result`, the runner
+  retries an initialization that in fact committed; the retry finds its own
+  session id and fails, and the abandoned id holds the lock until its lease
+  ends. That is an orphaned lock (a liveness problem), not a safety one. A work
+  transaction can also run twice this way.
+- The serializable read of the lock in `releaseLock` has no mutation. A
+  snapshot read there would let a release clear a lock another session just
+  took. That behaves like `endAnySession`, so no invariant would catch it.
+- In `InitDecide`, finding its own id counts as a
+  `SynchronizedSessionLockedException`; the Java throws a plain
+  `LoggableException`. The runner retries neither, and the case is
+  unreachable while every commit result is known.
 
 ### Run
 
@@ -435,11 +508,28 @@ How the model follows the Java:
 - A fully locked store cannot be opened, except by a lock change, which stands
   for opening with a matching bypass reason. Unknown and unspecified lock
   states, format versions, store creation and cacheability changes are not
-  modelled. `Cacheable` is a constant.
+  modelled. `Cacheable` is a constant. In the Java, an open with a bypass
+  reason never uses the cache, but the model lets a lock change open through
+  the cache too. That is safe, because the cache path adds the same header
+  conflict.
+- `WriteHonorsLock` covers writers that open the store with
+  `open`/`createOrOpen` and save through `saveRecord`. These paths are not
+  modelled:
+  - `uncheckedOpen` loads the header at snapshot isolation
+    (`preloadRecordStoreStateAsync`), so a writer opened that way checks the
+    lock with no read conflict and can commit after a concurrent
+    `FORBID_RECORD_UPDATE`.
+  - `overrideLockSaveRecordAsync` skips the lock check.
+  - An open with a `FULL_STORE` bypass reason lets its writers save records.
+- Unique-pending from readable fails the transaction in the model. The Java
+  `updateIndexStateToReadable` returns `false` instead, a no-op.
 - The cache is one shared entry, validated by the meta-data version stamp, as
   in `MetaDataVersionStampStoreStateCache`. Any database open may fill it,
-  with the stamp it read. `ReadVersionRecordStoreStateCache` validates by read
-  version instead and is not modelled. Real caches also expire entries by time.
+  with the stamp it read. The real cache merges entries and keeps the newer
+  stamp, and never hits when either stamp is absent, where the model allows an
+  absent-equals-absent hit. Both make the model more permissive.
+  `ReadVersionRecordStoreStateCache` validates by read version instead and is
+  not modelled. Real caches also expire entries by time.
 - In-process locking (`RecordStoreState.beginRead`) is not modelled.
 
 ### Run
@@ -526,9 +616,20 @@ key, as in the store.
   below.
 - A chunk scans the records with a read conflict (`ChunkRecordConflict`). The
   Java code scans at snapshot isolation for an idempotent index and adds a read
-  conflict for each indexed record, which gives the same conflicts.
+  conflict only for each scanned record it indexes. The model's range read also
+  conflicts on absent records and gaps, so it has more conflicts than the Java.
+  That is harmless for an idempotent index, because a user write maintains the
+  entry directly. The model's chunk also clears the entry of an absent record,
+  which the Java never does.
+- The chunk writes the range set blindly. In the Java, `RangeSet.insertRange`
+  also adds a read conflict over the inserted range, so the Java has one more
+  conflict between two chunks than the model.
 - A chunk covers a run of unbuilt records from the first missing one, as far as
-  a nondeterministic limit allows.
+  a nondeterministic limit allows. The model moves to finishing after one more,
+  empty chunk, which checks and writes the heartbeat. In the Java, a chunk that
+  finds nothing missing returns with no heartbeat work, and the chunk that
+  takes the last range ends the loop. `markIndexReadable` checks the range set
+  again, so this does not affect safety.
 - Not modelled: throttling, merges, and the scrubber. The indexing type stamp
   and the mismatch policies are in "Online indexer: type stamp and mismatch
   policies" below. Multi-target builds are in "Online indexer: multi-target builds"
@@ -537,7 +638,10 @@ key, as in the store.
   (`WRITE_ONLY_WITH_QUEUE`), and starting states and rebuilds, are in "Online
   indexer: queue state and rebuilds" below. Unique indexes
   (`READABLE_UNIQUE_PENDING`) are in "Online indexer: unique indexes".
-- A run starts with a readable index and no records.
+- A run starts with a readable index and no records, and the first transaction
+  rebuilds it. That is the `ifReadable = REBUILD` policy. The default policy is
+  `ifReadable = CONTINUE`, which skips the build of a readable index; the
+  default `ifDisabled = REBUILD` rebuilds a disabled one the same way.
 
 ### Run
 
@@ -605,6 +709,17 @@ is not idempotent, an aggregate such as a sum, in two write-only states:
   record's key only; a built record is maintained, and an unbuilt one has its
   new value indexed and is tracked. A chunk skips the tracked records.
 
+The chunks of the two modes read their records differently. A `WRITE_ONLY`
+chunk scans its records with a read conflict. With tracking,
+`IndexingBase.canUseSnapshotResolution` holds, so the chunk scans the records
+and reads their tracking entries at snapshot isolation
+(`isTrackedSnapshotAsync`). It then adds a read conflict on the key of each
+record it indexes, one that exists and is not tracked, through
+`addRecordReadConflictIfSnapshot`. A tracked record, or a record a user
+inserts after the chunk's read version, gets no conflict: an insert is always
+tracked. The `ChunkRecordConflict` switch drops the scan's conflict in
+`WRITE_ONLY` and these per-record conflicts with tracking.
+
 How the model differs from `OnlineIndexer.tla`:
 
 - The aggregate is a set of delta keys, one per transaction, each written only
@@ -637,7 +752,7 @@ java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
 | Config | Result | States generated / distinct |
 | --- | --- | --- |
 | `OnlineIndexerCounting.cfg` (1 indexer, 1 record, 4 transactions) | No error | 2,342,349 / 859,987, depth 61 |
-| `OnlineIndexerTracking.cfg` (the same, with tracking) | No error | 2,592,501 / 949,753, depth 66 |
+| `OnlineIndexerTracking.cfg` (the same, with tracking) | No error | 2,613,488 / 957,821, depth 67 |
 | `OnlineIndexerCountingTwoIndexers.cfg` (2 indexers) | No error | 5,183,125 / 1,914,064, depth 62 |
 
 Every config has four transactions and one record. Two records, or a fifth
@@ -657,6 +772,7 @@ witnesses and mutations need at most four.
 | `OnlineIndexerCountingBugFinishNoRangeCheck.cfg` | Fails `AggregateMatches`: `markReadable` does not check the range set, so an unbuilt aggregate becomes readable. |
 | `OnlineIndexerCountingBugNoRangeSetNoHeartbeatConflict.cfg` | Fails `AggregateMatches`: two indexers both go on, and neither the range set nor the heartbeats are read with a conflict. Both chunks index the same record. |
 | `OnlineIndexerTrackingBugTrackedNotSkipped.cfg` | Fails `AggregateMatches`: a chunk indexes a record a user write already indexed and tracked, so it is counted twice. |
+| `OnlineIndexerTrackingBugChunkNoRecordConflict.cfg` | Fails `AggregateMatches`: a tracking chunk adds no read conflict on the records it indexes, so a user update of an untracked, unbuilt record that commits after the scan is counted by both. |
 | `OnlineIndexerCountingRelaxChunkRangeSetConflict.cfg` | Passes: a chunk reads the range set at snapshot isolation, but the heartbeat conflict still separates two chunks. |
 | `OnlineIndexerCountingRelaxHeartbeatConflict.cfg` | Passes: the heartbeats are read at snapshot isolation, but the chunk's read conflict on the range set still separates two chunks. |
 
@@ -668,14 +784,30 @@ witnesses and mutations need at most four.
   also needed in the idempotent model. The first has no counterpart there,
   because a write-only idempotent index is maintained directly with no range
   set read.
-- **Two chunks are kept apart twice.** Each chunk reads the whole range set and
+- **Two chunks are kept apart twice in the model, three times in the Java.**
+  Each chunk reads the whole range set and
   the whole heartbeat range with a conflict. Either read alone stops two
   indexers from indexing one record; only removing both double counts. The
+  model writes the range set blindly, but in the Java `RangeSet.insertRange`
+  always adds a read conflict over the range it inserts, a third guard. So the
+  Relax config and `BugNoRangeSetNoHeartbeatConflict` describe states the Java
+  cannot reach, and they understate how many guards the Java has. The
   Java code skips the heartbeat check in a mutual build (`allowMutual`), so
-  there the range set read is the only guard. Mutual builds are in "Online
-  indexer: mutual indexing" below.
+  there the range set reads, including the insert's, are the guards. Mutual
+  builds are in "Online indexer: mutual indexing" below.
 - **With tracking, the chunk must skip tracked records.** Without the skip, a
   record that a user write indexed and tracked is counted again by the chunk.
+- **With tracking, per-record conflicts are enough.** The chunk reads its
+  records and the tracking table at snapshot isolation and adds a conflict only
+  on the records it indexes, and `OnlineIndexerTracking.cfg` still passes. A
+  user update of an untracked, unbuilt record and the chunk that indexes that
+  record conflict in both orders. If the user write commits first, the chunk
+  conflicts on the record key. If the chunk commits first, the user write
+  conflicts on the record's range set key. With `ChunkRecordConflict = FALSE`
+  and tracking, TLC breaks `AggregateMatches`: the chunk indexes the old value
+  of a record that a user update has already indexed and tracked, so the
+  record is counted twice. `OnlineIndexerTrackingBugChunkNoRecordConflict.cfg`
+  is that mutation.
 
 ### Limits
 
@@ -701,8 +833,10 @@ The queue follows `FDBRecordStore.updateSecondaryIndexes`,
 - A user write in the queue state does not touch the index or the range set. It
   reads the index state key with a conflict and writes a queue entry under a
   unique key, so enqueues never conflict with each other.
-- A chunk reads the queue at snapshot isolation (`populateDrainRequiredIndexes`),
-  never applies it, and the indexer drains in separate transactions after the
+- A chunk checks whether the queue needs a drain (`populateDrainRequiredIndexes`).
+  The Java reads only the queue's size counter, at snapshot isolation; the
+  model reads the queue at snapshot isolation. The chunk never applies the
+  queue, and the indexer drains in separate transactions after the
   chunk commits. Each drain transaction reads the queue at snapshot isolation,
   applies the oldest entry directly, with no range set check, and clears the
   entry with a read conflict on its key.
@@ -710,7 +844,10 @@ The queue follows `FDBRecordStore.updateSecondaryIndexes`,
   throws and the indexer drains again. If it is empty, the state, the range
   set, the queue and the heartbeats are cleared in the same transaction. The
   class comment of the queue says it does not stop an enqueue that starts after
-  that commit; the index state does.
+  that commit; the index state does. The model checks the queue whenever the
+  state read in that transaction is the queue state. The Java drains and checks
+  only for the indexes in `common.getQueuedIndexes()`, a list filled once, in
+  the indexer's first transaction. See "Limits" for what that leaves out.
 
 The starting states and rebuilds follow the policy table in `IndexingBase`:
 
@@ -719,7 +856,13 @@ The starting states and rebuilds follow the policy table in `IndexingBase`:
   policy REBUILD, any state is rebuilt.
 - A rebuild writes the state key only if the state changes, then clears the
   index entries, the range set, the queue and every indexer's heartbeat, then
-  writes its own heartbeat.
+  writes its own heartbeat. In the Java, a rebuild of a queue-state index
+  writes the state key twice: `clearAndMarkIndexWriteOnly` sets plain
+  `WRITE_ONLY`, then `markSingleIndexWriteOnly` sets `WRITE_ONLY_WITH_QUEUE`.
+  The final value is the same, but the Java has a write conflict the model
+  does not. The Java also clears the heartbeats before it checks them, while
+  the model reads them with a conflict before the clear, so the model's
+  rebuild may have a conflict that the Java lacks.
 - `markIndexDisabled` writes the state and clears all index data. A user write
   to a disabled index does nothing.
 - A seeded record: with `SeedRecord = TRUE`, record 1 exists at the start, and
@@ -806,6 +949,28 @@ needs more steps than the exhaustive search can reach.
   index when the queue is full (`DISABLE_INDEX_ON_PENDING_WRITE_QUEUE_OVERFLOW`),
   `DELETE_WHERE` entries, the refusal reasons for the queue, and the type
   stamp. Unique indexes are in "Online indexer: unique indexes" below.
+- Not modelled, and each can lose queued writes in the Java:
+  - Marking readable outside a build: `OnlineIndexer.markReadable` on a fresh
+    indexer, `markReadableIfBuilt`, or a direct `FDBRecordStore.markIndexReadable`.
+    None of them checks the queue, and marking readable clears it with the
+    build data. `OnlineIndexerPendingWriteQueueTest.markReadableFromFreshIndexerKeepsQueuedWrites`
+    reproduces this (disabled until fixed).
+  - An indexer whose first transaction saw plain `WRITE_ONLY`, when another
+    indexer then rebuilds into the queue state and completes the range set.
+  - `markIndexWriteOnly(index, WRITE_ONLY)` on a queue-state index changes the
+    state without clearing the queue, so `QueueOnlyInQueueState` does not hold
+    in the Java.
+- A chunk's record scan is a serializable range read. The Java scans at
+  snapshot isolation for an idempotent index, with a read conflict only on each
+  record it indexes.
+- Heartbeat expiry is arbitrary in the first transaction, but a chunk always
+  fails on another indexer's heartbeat. In the Java, `checkHeartbeats` honours
+  the lease in chunks too, so two indexers can run chunks at the same time
+  after expiry; that interleaving is not explored.
+- A drain transaction in the Java also checks and updates the heartbeat, which
+  adds a conflict on the state key. The Java bounds re-drains by
+  `getPendingWriteQueueIndexesMaxDrainAttempts`; the model retries without
+  bound. The Java always drains before the mark transaction.
 
 ## Online indexer: unique indexes
 
@@ -909,8 +1074,21 @@ the index really becomes readable with a duplicate.
 - Two records, so a group of three or more duplicates is not checked. The Java
   records a violation pair for each other record, and clears a value only when
   one violation is left.
-- A pending start, marking a pending index readable, and an index that stops
-  being unique are not modelled.
+- Marking a pending index readable, and an index that stops being unique, are
+  not modelled. A pending start is not reached: no initial state is pending.
+  The model's `T0Step` has a dead branch that fails on a pending start; the
+  Java (`OnlineIndexer` policy `MARK_READABLE`) tries to mark it readable
+  instead.
+- A save that does not change the indexed value is a no-op for the index in
+  the Java (`StandardIndexMaintainer.update` drops unchanged entries). The
+  model removes and re-adds the entry. In a pending index with a duplicate,
+  that rejects a write the Java accepts; elsewhere it only adds conflicts.
+- A chunk's record scan is a serializable range read. The Java scans at
+  snapshot isolation for an idempotent index, with a read conflict only on each
+  record it indexes. The uniqueness read is serializable on both sides, so this
+  is believed safe, but it is not checked.
+- Marking pending keeps the heartbeat in the model; the Java clears it before
+  marking readable or pending. No invariant mentions the heartbeat.
 - The queue state, the tracking state and non-idempotent unique indexes are not
   combined with this model.
 - The commit check is a step at the end of the user write. In the Java it runs
@@ -928,23 +1106,37 @@ How the model follows the Java:
 - Each indexer computes its own fragment boundaries, and they are not
   coordinated, so fragments of two indexers can overlap without being equal.
   The model lets a chunk take any run of records as its fragment.
-- A chunk lists the missing ranges of the whole range set at snapshot isolation.
+- A chunk lists the missing ranges of the whole range set, with no conflict.
+  The Java reads them through `context.ensureActive()`, which does add a read
+  conflict range, but the listing runs in an outer transaction that writes
+  nothing, so its commit checks no conflicts. The fragment is built in inner
+  transactions nested in that outer one, so in the Java the listing is read at
+  an older version than the slice; the model reads both at one version. The
+  listing only chooses a fragment and decides "nothing missing", and marking
+  readable checks the range set again, so this is believed safe.
   If nothing is missing, the scan is over. Otherwise it takes its fragment, reads
   only the slice of the range set that the fragment covers
   (`firstMissingRangeAsync(begin, end)`), indexes the first missing records of
   the slice, adds one delta for them, and inserts their range into the range set
-  with `RangeSet.insertRange(requireEmpty)`, which reads that range with a
-  serializable conflict and writes it.
+  with `RangeSet.insertRange(requireEmpty)`. `insertRange` always reads the
+  range with a serializable conflict, whatever `requireEmpty` is;
+  `requireEmpty` only limits the scan and decides whether to write.
 - A chunk never reads the heartbeats. In a mutual build the heartbeat is only
   written (`allowMutual`). A second indexer joins with an equal stamp and no
   heartbeat check.
 - Every indexer that finds nothing missing calls `markIndexReadable`. A second
   finisher finds the index readable and does nothing. A chunk that finds the
-  index already readable ends the build without an error
-  (`UnexpectedReadableException`, handled for mutual builds).
+  index already readable ends the build without an error. In the Java,
+  `expectedIndexStatesOrThrow` throws `UnexpectedReadableException` before the
+  chunk runs, the transaction is abandoned, and the mutual build handles the
+  exception as done; the model has the chunk commit nothing.
 - A conflict between two chunks makes the indexer jump to another fragment
-  (PR 2088). The jump is liveness, not safety, so the model only has the abort
-  and the retry.
+  (PR 2088). The model only has the abort and the retry. In the Java the
+  conflict is swallowed and the chunk is not retried. If the next listing finds
+  the same fragment and range, `anyJumperSaysBuild` rethrows the stored
+  exception, and nothing clears it on that path, so a conflict not caused by the
+  range set (for example a user write to a scanned record) may end the build
+  once the retries run out. This is not checked by a test.
 - User writes use the range set, as in the counting model.
 
 ### Properties checked
@@ -1017,6 +1209,13 @@ concurrent chunks and one more.
   or one with tracking is not combined with this model.
 - The conversion of a by-records build to a mutual build
   (`BY_RECORDS_TO_MUTUAL`) and the fallback to a records scan are not modelled.
+- One target index. With several targets, the Java reads only target 0's range
+  set for the slice; the others are protected only by the insert's conflict.
+- `ReadableStart` rebuilds a readable index, which needs `ifReadable = REBUILD`.
+  With the default `CONTINUE`, the Java does not build a readable index.
+- `BuiltOnlyWhileBuilding` holds on the modelled paths only:
+  `uncheckedMarkIndexReadable` and `READABLE_UNIQUE_PENDING` leave the range
+  set in place.
 
 ## Online indexer: multi-target builds
 
@@ -1032,7 +1231,10 @@ How the model follows the Java:
 
 - The first transaction (`handleStateAndDoBuildIndexAsync`) reads both states.
   Both readable: both are rebuilt in one transaction, so both states, both
-  aggregates and both range sets are reset together. Both write-only: the build
+  aggregates and both range sets are reset together. That is the
+  `ifReadable = REBUILD` policy; with the default `CONTINUE`, the Java builds
+  nothing. The usual start, a disabled index (default `ifDisabled = REBUILD`),
+  is not modelled but rebuilds the same way. Both write-only: the build
   continues. Any other mix: `ValidationException`.
 - A chunk reads both states (`expectedIndexStatesOrThrow`). All readable or a
   mix ends the build with an exception. It takes the next missing range from the
@@ -1041,14 +1243,19 @@ How the model follows the Java:
 - The chunk then inserts the range into each range set with
   `insertRange(requireEmpty)`. The insert into the follower reads its range and
   writes nothing if any part is already built. The Java ignores that result, and
-  the model does too, so the delta is added either way.
+  the model does too, so the delta is added either way. The model writes the
+  primary's range blindly; in the Java the primary also goes through
+  `insertRange`, which always adds a read conflict over the range.
 - A user write maintains each target on its own: it reads that target's state
   and, if the target is write-only, that target's range key for the record.
 - Marking readable is one transaction for each target, and they run in parallel.
   A target that fails (the range set is not complete) does not stop the others.
 - The indexer process may stop and start again (`MaxRestarts`). It starts with
   the first transaction. The model has no special case for a readable primary
-  with a write-only follower: that mix is an exception.
+  with a write-only follower: that mix is an exception. In the Java, with the
+  default `ifReadable = CONTINUE`, a readable primary makes the first
+  transaction return before the follower's state is checked, and `buildIndex`
+  reports success with the follower still write-only.
 
 ### Properties checked
 
@@ -1098,22 +1305,33 @@ java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
   follower a second time. A build can reach this state only if the range sets of
   the targets differ at the start. Every Java path that I read writes them
   together, so I found no way to reach it. Only the state check and the stamp
-  check guard the start. The range set mismatch is found, at the earliest, when
-  marking readable (`IndexNotBuiltException`). The skewed start is a
-  hypothetical, not a reported bug.
+  check guard the start. In the modelled skew the follower has more built than
+  the primary, so its range set ends complete, marking readable succeeds, and
+  the double count is never detected. `IndexNotBuiltException` at marking
+  readable would catch only a follower that lacks ranges the primary has. The
+  Java comments that say a mismatch "would be caught during indexing"
+  (`IndexingBase`) and that "each inserted range is validated as empty"
+  (`IndexingMultiTargetByRecords`) overstate this: the `insertRange` result is
+  discarded. The skewed start is a hypothetical, not a reported bug.
 - **A user write needs its range set read conflict.** As in the mutual model,
   without it a user write that saw a record unbuilt can commit after the chunk counted the old value,
   and its change is lost.
 - **A multi-target build does not finish atomically.** Each target is marked
   readable in its own transaction. If the process stops between them, one target
-  is readable and the other is write-only. A restart then fails in its first
-  transaction with a state mismatch. The Java handles a mix of readable and
+  is readable and the other is write-only. Either target can finish first. If
+  the follower is readable and the primary write-only, a restart fails in its
+  first transaction with a state mismatch. If the primary is readable, a restart
+  with the default policy returns success without building or marking the
+  follower; with `ifReadable = MARK_READABLE` it marks readable instead. The
+  Java handles a mix of readable and
   write-only targets (`UnexpectedReadableException(false)`) only for mutual
   builds. The build can be completed by calling `markReadable` for the
   remaining target. This is a real gap in recovery, not a loss of data.
 - **The chunk read of the primary range set is redundant with one indexer.**
   The model has no second indexer, so it does not show whether it is needed
-  with two.
+  with two. The Relax config also leaves out the primary insert's own read
+  conflict, which the Java always has, so it shows less than it seems: no code
+  variant drops the listing conflict and the insert conflict together.
 - I found no bug in the Java that causes a wrong index.
 
 ### Limits
@@ -1127,7 +1345,8 @@ java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
   that case.
 - A start with one target readable and one write-only, and the policy options
   for it, are not modelled. The model fails on any mix. In the Java, a readable
-  primary can lead to marking readable instead.
+  primary returns success with the default `ifReadable = CONTINUE`, and marks
+  readable with `ifReadable = MARK_READABLE`.
 - The type stamp is not combined with this model; see "Online indexer: type stamp
   and mismatch policies".
 - `Subset` and `Wide` have equal state counts. A one-to-one map between their
@@ -1149,6 +1368,11 @@ How the model follows the Java:
 - Methods: `R` (by records), `M` (mutual) and `I` (by index). Two indexers each
   ask for a method (`Meth1`, `Meth2`). A stamp has the method, and `!` when it is
   blocked.
+- The policy is the default but for the mismatch, conversion and unblock
+  switches: `ifWriteOnly` is `CONTINUE`, record scans are allowed, and a
+  readable index is treated as the Java treats a disabled one (`ifDisabled`
+  `REBUILD`). With the default `ifReadable` `CONTINUE`, the Java does not build a
+  readable index at all, so the model's readable start allows more behaviours.
 - The first transaction (`setIndexingTypeOrThrow`). A readable index, or a
   write-only index that the policy rebuilds, is cleared and gets the new stamp.
   A write-only index is continued, and the saved stamp decides in the Java order:
@@ -1159,15 +1383,27 @@ How the model follows the Java:
   may take it only if no range is built.
 - Each chunk reads the stamp with a conflict (`validateTypeStamp`) and compares
   only the method. A missing stamp passes for a by-records chunk only. A blocked
-  stamp fails.
+  stamp fails. With `SourceUnusable`, a by-index chunk may instead throw
+  `UnusableSourceIndexException` (`validateSourceOrThrowEx`: the source index is
+  not scannable, or does not fit the target). The model makes this a free
+  choice on each by-index chunk, not a state of the source index.
 - Marking readable does not check the stamp. It clears the state, the range set
   and the stamp.
 - The catcher (`indexingCatcher`) handles `PartlyBuiltException` by
-  `ifMismatchPrevious`. `CONTINUE` falls back to a records scan once if the
-  saved method is by records, mutual or missing, and continues once with the
-  saved by-index build for a non-mutual by-records indexer. Each is tried once.
-  `REBUILD` relaunches with the policy `REBUILD` for a write-only index.
-  `ERROR` throws.
+  `ifMismatchPrevious`. `CONTINUE` falls back to a records scan if the saved
+  method is by records, mutual or missing, and continues with the saved by-index
+  build for a non-mutual indexer that is not already building by that source
+  index (with one source in the model: a by-records indexer). Both are tried
+  only if no fallback ran yet (`!state.fallbackToRecordsScan`); after a fallback
+  any mismatch throws. `REBUILD` relaunches with the policy `REBUILD` for a
+  write-only index. `ERROR` throws.
+- The catcher handles `UnusableSourceIndexException` of a by-index build. If the
+  catcher had switched to the saved by-index build, it rebuilds by the requested
+  method (`ifWriteOnly` `REBUILD`). Otherwise it falls back to a records scan
+  if no fallback ran yet. A fallback, from either exception, sets the forced
+  stamp overwrite (`enforceStampOverwrite`) on each later attempt.
+- The Java ends any relaunch chain after `INDEXING_ATTEMPTS_RECURSION_LIMIT`
+  (5) attempts. The model has no such count: the finite `Txns` bound the runs.
 - `blockIndexBuilds` and `unblockIndexBuilds` change only a stamp that exists.
 
 ### Properties checked
@@ -1190,16 +1426,18 @@ java -XX:+UseParallelGC -Xmx8g -cp ~/.local/lib/tla2tools.jar tlc2.TLC \
 | Config | Result | States generated / distinct |
 | --- | --- | --- |
 | `OnlineIndexerStamp.cfg` (readable start, by records and mutual) | No error | 1,068,806 / 368,043, depth 48 |
-| `OnlineIndexerStampPartlyBuiltByIndex.cfg` (by records and by index, `CONTINUE`) | No error | 817,702 / 271,200, depth 41 |
+| `OnlineIndexerStampPartlyBuiltByIndex.cfg` (by records and by index, `CONTINUE`, source may be unusable) | No error | 834,017 / 277,361, depth 41 |
 | `OnlineIndexerStampPartlyBuiltByRecords.cfg` (by index and mutual) | No error | 1,313,341 / 429,152, depth 42 |
 | `OnlineIndexerStampLegacy.cfg` (write-only, a range built, no stamp) | No error | 347,987 / 115,225, depth 40 |
 | `OnlineIndexerStampNoConversion.cfg` | No error | 811,203 / 266,882, depth 41 |
-| `OnlineIndexerStampRebuild.cfg` (`REBUILD`) | No error | 867,768 / 290,663, depth 41 |
-| `OnlineIndexerStampError.cfg` (`ERROR`) | No error | 762,186 / 248,361, depth 41 |
+| `OnlineIndexerStampRebuild.cfg` (`REBUILD`, source may be unusable) | No error | 883,665 / 296,648, depth 41 |
+| `OnlineIndexerStampError.cfg` (`ERROR`, source may be unusable) | No error | 777,085 / 253,893, depth 41 |
 | `OnlineIndexerStampNoUnblock.cfg` | No error | 1,026,684 / 349,109, depth 48 |
-| `OnlineIndexerStampRelaxForceNoScanCheck.cfg` | No error | 848,512 / 283,257, depth 41 |
 
-All configs use 5 transactions and two records.
+All configs use 5 transactions and two records. `SourceUnusable` is `TRUE` in
+the configs with a by-index indexer. In `PartlyBuiltByRecords` and `Legacy` the
+by-index indexer always meets a mismatch in its first transaction, so it never
+runs a chunk, and the counts do not change.
 
 ### Witnesses and mutations
 
@@ -1210,6 +1448,8 @@ All configs use 5 transactions and two records.
 | `OnlineIndexerStampWitnessFallback.cfg` | Fails `NoFallback`: the catcher falls back to a records scan. |
 | `OnlineIndexerStampWitnessSourceRelaunch.cfg` | Fails `NoSourceRelaunch`: the catcher continues with the saved by-index build. |
 | `OnlineIndexerStampWitnessRebuildRelaunch.cfg` | Fails `NoRebuildRelaunch`: the catcher rebuilds. |
+| `OnlineIndexerStampWitnessUnusableFallback.cfg` | Fails `NoUnusableFallback`: a by-index build finds its source index unusable and falls back to a records scan. |
+| `OnlineIndexerStampWitnessUnusableRebuild.cfg` | Fails `NoUnusableRebuild`: a by-records indexer continues the saved by-index build, finds the source unusable, and rebuilds by records. |
 | `OnlineIndexerStampWitnessConversion.cfg` | Fails `NoConversion`: a stamp changes from mutual to by records. |
 | `OnlineIndexerStampWitnessBlocked.cfg` | Fails `NoBlockedStamp`: a stamp is blocked. |
 | `OnlineIndexerStampWitnessChunkConflict.cfg` | Fails `NoChunkConflictAbort`: a chunk aborts on a conflict. |
@@ -1217,7 +1457,7 @@ All configs use 5 transactions and two records.
 | `OnlineIndexerStampBugChunkNoValidation.cfg` | Fails `ChunkMatchesStamp`: a chunk does not check the stamp. |
 | `OnlineIndexerStampBugSetupNoStampCheck.cfg` | Fails `StampMatchesRanges`: the first transaction overwrites the saved stamp unchecked. |
 | `OnlineIndexerStampBugLegacyAnyMethod.cfg` | Fails `StampMatchesRanges`: a write-only index with no stamp is continued by any method. |
-| `OnlineIndexerStampRelaxForceNoScanCheck.cfg` | Passes: see below. |
+| `OnlineIndexerStampRelaxForceNoScanCheck.cfg` | Fails `StampMatchesRanges`: see below. |
 
 ### What the checks show
 
@@ -1231,15 +1471,22 @@ All configs use 5 transactions and two records.
   holds both kinds.
 - **The check of the saved stamp in the first transaction is required.** Without
   it, a build of another method overwrites the stamp of a partly built index.
-- **The "no range is built" check on the fallback overwrite is not needed for
-  these kinds.** The fallback runs only for a saved method of by records, mutual
-  or missing, and by records and mutual build the same kind of range. The check
-  would matter if the fallback could replace a by-index stamp. It cannot reach
-  one in the Java as I read it. This is a limit of the model, because the model
-  has no target lists (see below).
-- **Each catcher adjustment ends.** Fallback and by-index continuation are each
-  tried once, so a mismatch that no adjustment can fix ends the build with an
-  exception. I found no loop.
+- **The "no range is built" check on the fallback overwrite is required.** A
+  fallback after a mismatch runs only for a saved method of by records, mutual
+  or missing, and those build the same kind of range. But the catcher also falls
+  back to a records scan when a by-index build finds its source index unusable
+  (`UnusableSourceIndexException`). The stamp is then by index, and ranges of
+  the source index may be built. Only `isWriteOnlyButNoRecordScanned` stops the
+  records build from taking them over. Without the check, the forced overwrite
+  writes a by-records stamp over by-index ranges (`StampMatchesRanges`, depth
+  14). With only by-records and mutual indexers the path cannot be reached: the
+  earlier version of this config, with those two, passed.
+- **Each catcher adjustment ends, but not each by a flag.** Fallback and the
+  by-index continuation run only while no fallback ran, and a fallback is set
+  once. So after a fallback any mismatch throws. `REBUILD` and the rebuild after
+  an unusable source have no such guard: they relaunch again on a later
+  mismatch. In the Java `INDEXING_ATTEMPTS_RECURSION_LIMIT` (5) ends such a
+  chain. The model checks no bound, only the finite runs.
 - I found no bug in the Java.
 
 ### Limits
@@ -1255,8 +1502,10 @@ All configs use 5 transactions and two records.
 - A block has no expiry. The Java treats an expired block as not blocked.
 - A block id is not modelled: any unblock removes the block.
 - The scrubber stamp (`SCRUB_REPAIR`) is not modelled.
-- The by-index build is only a different kind of range. Its source index and its
-  change of source index are not modelled.
+- The by-index build is only a different kind of range, with one source index.
+  A change of source index is not modelled. An unusable source index is a free
+  choice on each by-index chunk, so a source can be unusable for one chunk and
+  usable for the next. `forbidRecordScan` is not modelled.
 - No heartbeats, and no index data, so a double count is not checked here.
 
 ## RangeSet spec
@@ -1285,6 +1534,10 @@ How the model follows the Java:
   gaps, cut at the limit. The gap search is the same walk as the one in
   `insertRange`, and the model uses one function for both, written from the
   Java loops.
+- `contains` and `missingRanges` add their conflicts only when the transaction
+  they are given is not a snapshot view (`addReadConflict*IfNotSnapshot`). The
+  model passes a serializable transaction, as `IndexingRangeSet` does
+  (`ensureActive()`).
 - A reader that depends on an answer writes a key after it (`OK(t)`), so that
   its commit is checked for conflicts. A read-only commit is never checked.
 - The chunk is the indexer's pattern: the first missing range of the whole key
@@ -1297,8 +1550,9 @@ How the model follows the Java:
   operation on the set of covered points at the version before its commit. This
   holds for `contains`, for `missingRanges` (against a gap list computed from the
   set alone), and for both kinds of `insertRange`.
-- `ReadOnlyInsertCurrent`: an insert that returns false wrote nothing, and its
-  answer is true at its read version.
+- `ReadOnlyInsertCurrent`: the answer of an insert that returns false is true
+  at its read version. That such an insert writes nothing follows from how the
+  actions are written; it is not checked.
 - `InsertEffect`: a commit adds its range to the covered points and changes
   nothing else; reads change nothing.
 - `ChunkInsertsEmpty`: the range that a chunk inserts is empty when the chunk
@@ -1331,7 +1585,7 @@ A run with four transactions did not finish in 13 minutes and is not included.
 | `RangeSetWitnessConsolidation.cfg`, `RangeSetWitnessConsolidationByInsert.cfg` | Fail: a chunk, and a plain insert, extend the entry before them. |
 | `RangeSetWitnessAdjacentEntries.cfg` | Fails `NoAdjacentEntries`: two entries touch. |
 | `RangeSetWitnessTwoGaps.cfg` | Fails `NoTwoGaps`: one insert fills two gaps (four points). |
-| `RangeSetWitnessTruncatedMissing.cfg` | Fails `NoTruncatedMissing`: `missingRanges` returns fewer gaps than exist because of its limit. |
+| `RangeSetWitnessTruncatedMissing.cfg` | Fails `NoTruncatedMissing`: a committed `missingRanges` returns fewer gaps than existed at its commit version, because of its limit. |
 | `RangeSetWitnessConflictAbort.cfg` | Fails `NoConflictAbort`: a transaction aborts on a conflict. |
 | `RangeSetWitnessClearWithEntries.cfg` | Fails `NoClearWithEntries`: a clear removes entries. |
 | `RangeSetBugContainsSnapshot.cfg` | Fails `ResultCurrent`: `contains` at snapshot isolation with no conflict added. |
@@ -1350,10 +1604,13 @@ A run with four transactions did not finish in 13 minutes and is not included.
   `missingRanges`, or the conflict of `contains` gives a wrong answer in at least
   one run. A snapshot `contains` is safe only if the conflict is added after it.
 - **The read conflict on the entry that a consolidating insert extends is not
-  needed.** Without it the state graph has the same number of states as with it,
-  which shows that it never causes an abort. The read conflict range over the
-  new range and the write conflict range already cover every reader of the
-  points that change. This is a redundant safeguard, and a cheap one.
+  needed, at this size.** Without it the state graph has the same number of
+  states as with it, which is strong evidence, though not a proof, that it never
+  causes an abort with three points and three transactions. A hand argument
+  supports the conclusion in general: the read conflict range over the new
+  range, the write at the entry before, and a clear of the whole subspace
+  already cover every reader and writer of the points that change. This is a
+  redundant safeguard, and a cheap one.
 - **The set is not always in its smallest form.** Two entries can touch, for
   example when two inserts run side by side. No result depends on this.
 - **A chunk never inserts into a range that is already built.** In the chunk's
@@ -1372,7 +1629,18 @@ A run with four transactions did not finish in 13 minutes and is not included.
 - `isEmpty` and `rep` are not modelled. `missingRanges` is checked for every pair of
   bounds, with the limit 1 or no limit in separate configs.
 - The key checks (a key outside `[\x00, \xff)`) and the inverted range check are
-  not modelled.
+  not modelled. `insertRange` checks only `begin`, so an `end` above `\xff` is
+  accepted and can create an entry past `FINAL_KEY`, which `isEmpty` and
+  `contains` do not expect.
+- Empty ranges and odd limits are outside the model, which needs `a < z` and a
+  limit of at least 1. In the Java, `insertRange` with `begin == end` returns
+  false with no transaction work, so with `requireEmpty` an empty span is
+  "refused". `missingRanges` accepts `begin == end`, and a limit of 0 or less
+  still returns one range, because the count is checked only after the first
+  result.
+- The chunk inserts a prefix of the gap. The reverse by-index indexer
+  (`IndexingByIndex`) inserts `[continuation, rangeEnd)`, a suffix, which never
+  consolidates and leaves the set fragmented; that case is not checked.
 - The asynchronous reads are modelled as steps of one transaction. A read that
   finishes after a write in the same transaction is not modelled.
 
@@ -1426,8 +1694,8 @@ code:
 
 ### Candidate issues
 
-These are found in the model and are not confirmed against a running server.
-Each needs a test.
+These are found in the model and confirmed by reading the code, not against a
+running server. Each needs a test.
 
 - **A schema change after the first statement is not applied.**
   `JDBCRelationalConnection.setSchema` only sets a client field.
@@ -1435,15 +1703,48 @@ Each needs a test.
   `createTransactionalToken`, when the first statement of the session arrives.
   `FRL.executeInternal` does not reapply it. After `setSchema` in autoCommit=off
   mode, later statements in the same stream still run against the first schema.
+  The request's database and connection options are dropped the same way.
   `GrpcSessionSchemaChange.cfg` shows it as a `SchemaConsistency` violation.
   The main configs do not change the schema.
 - **Two threads sharing one connection can swap responses.**
   `StatefulServerConnection.sendRequest` is not synchronized, and the response
   queue pairs a response with a request by order only. If two threads each have
   a request outstanding, the thread that polls first takes the first response,
-  which may belong to the other thread. `GrpcSessionTwoThreads.cfg` shows it as
-  a `NoMismatch` violation. It matters only if one connection is used by
+  which may belong to the other thread. Two threads calling `onNext` on the
+  request observer at once also break gRPC's rule that a stream observer is
+  not thread-safe. Responses of the same kind are swapped silently; different
+  kinds fail with "Wrong kind of response". `GrpcSessionTwoThreads.cfg` shows it
+  as a `NoMismatch` violation. It matters only if one connection is used by
   several threads at once.
+
+### Paths the model leaves out
+
+- **A failed statement is not free of side effects.** The model's
+  `HandleExec` leaves the transaction unchanged on an error. With autoCommit
+  off, `AbstractEmbeddedStatement.executeInternal` starts the transaction before
+  running and rolls back on error only when `canCommit()` is true, which it is
+  not here. A failed multi-row DML can leave some rows in the transaction, and a
+  later commit makes them durable, which the model's `NoPhantomCommit` would not
+  allow. A commit after a failed first statement also succeeds in the code but
+  is an error in the model.
+- **Cleanup after a server `RuntimeException` may not run.** `ServerInternalError`
+  closes the token at once. In the code, `onNext` rethrows a
+  `StatusRuntimeException`, which the interceptor turns into a server-side
+  close. gRPC does not then call `onError` or `onCompleted` on the request
+  observer, so `closeConnectionIfExists` may never run, and the embedded
+  connection and its transaction would leak. This needs a test before
+  `CleanClose` can be relied on for that path.
+- **Token creation and close can fail.** The model always creates a live token.
+  In the code, a failed `createTransactionalToken` leaves the token null, so the
+  next statement retries with its own schema; if `setAutoCommit(false)` fails
+  inside it, the connection leaks. A failed `EmbeddedRelationalConnection.close`
+  leaves `TransactionalToken` holding the connection, and the failure is only
+  logged.
+- **The client is stuck after a timeout or stream error.** The client stays in
+  transactional mode. Every later call, including `setAutoCommit(true)`, throws
+  an unchecked `IllegalStateException` from `checkClosed`, and `autoCommit`
+  stays false. The model matches this, but it is a usability issue.
+- `EnterTxnMode` allows only one server handler at a time.
 
 ### Run
 
@@ -1497,7 +1798,8 @@ Keys:
   (partitioning value, primary key); the model orders the pairs as one integer.
 - `L(p, d)`: document `d` in the Lucene directory of partition `p`.
 - `K(p)`: the directory lock and file id sequence of partition `p`. Every
-  writer of a partition reads and writes it.
+  user writer of a partition reads and writes it; the model's rebalance only
+  writes it (see below).
 - `R(d)`: the record of document `d`.
 
 How the model follows the Java:
@@ -1507,13 +1809,46 @@ How the model follows the Java:
   limited reverse scan finds the partition with the largest `from` <= key, with
   a read conflict only on the scanned range; with no such partition the oldest
   is used, or the first is created. The count increments, `from` and `to` only
-  widen, and the metadata is re-keyed when `from` changes.
+  widen, and the metadata is re-keyed when `from` changes. In the Java, a save
+  deletes the old copy only when the indexed fields changed.
 - A rebalance reads all the partition metadata, picks a partition, and either
   removes it (it is empty, has a neighbor, and its directory has no documents)
   or, if its count is over the high watermark, moves its oldest document to the
   older neighbor if that has room, else to a new partition with id max + 1.
 - Values are strings built with `ToString`, because TLC cannot order tuples or
   integers against the strings `Absent` and `Unwritten`.
+
+Where the model differs from the Java:
+
+- **A new key older than a full oldest partition.** The model always widens and
+  re-keys the oldest partition. The Java (`getOrCreatePartitionInfo`) creates a
+  new partition with id max + 1 when the oldest partition is at or above the
+  high watermark, after a full serializable read of the metadata. With a high
+  watermark of 1 that path is the common one, and the model does not check it,
+  including its id allocation racing with a rebalance.
+- **The rebalance's destination count update is not awaited.** The model writes
+  the destination's metadata in the rebalance transaction. In the Java,
+  `moveDocsFromPartition` calls `addToAndSavePartitionMetadata` for each moved
+  document and discards the returned future. That call reads the metadata and
+  then sets it under an in-transaction lock, so the rebalance can complete, and
+  its transaction commit, before the destination count is written.
+  `LucenePartitionerTest.rebalancePartitionsWithMetadataLockHeldCompletesWithAllCountsUpdated`
+  reproduces this by holding the lock: the rebalance completes with the counts
+  summing to 10 of 15 documents (disabled until fixed). A lost update would
+  break `CountsMatch`.
+- **Rebalance never reads the lock key in the model.** In the Java, rebalance
+  opens an IndexWriter on the source and on the destination, which reads and
+  writes the file lock. The model drops that conflict.
+- **Some lookups have wider conflicts in the model.** With no partition at or
+  before the key, the model does a full range read; the Java scans forward with
+  limit 1, so its conflict ends at the oldest partition's key. A delete in the
+  model reads all metadata; the Java does a limited reverse scan, and reads all
+  metadata only when it decrements. The Java delete takes the IndexWriter, and
+  with it the lock read and write, before it looks the document up; the model
+  writes the lock only when the document is found. When no partition is at or
+  before the key, the Java delete falls back to the oldest partition, where the
+  model skips the delete. The extra conflicts in the model reduce the
+  interleavings it explores.
 
 ### Properties checked
 
@@ -1535,7 +1870,8 @@ How the model follows the Java:
 - Rebalance moves one document at a time (a repartition document count of 1).
 - A delete decrements the count only when it finds the document. The
   delete-by-query fallback, which does not decrement, is the mutation
-  `DeleteDecrements = FALSE`.
+  `DeleteDecrements = FALSE`; it is routine without the primary-key segment
+  index (see below).
 - Not modelled: the pending write queue and the merge indicator, queries, the
   partition selection for queries, and the merge scheduler.
 - Rebalance runs as one transaction with a single attempt, as in the Java; the
@@ -1593,9 +1929,13 @@ simulation only.
   check does not cover it.
 - **Counts can drift when a delete does not find its document.** The mutation
   shows what a missed decrement does. In the Java this is the delete-by-query
-  fallback of `deleteDocument`. `removeEmptyPartition` checks the real document
-  count before it removes a partition, which protects against removing a
-  partition that still holds documents.
+  fallback of `deleteDocument`, which returns 0 so the count is not
+  decremented. That fallback runs on every delete when the primary-key segment
+  index is off, an optional setting that partitioned indexes do not require, so
+  for those indexes the mutation's behaviour is the normal one. A delete routed
+  to the pending write queue also returns 0. `removeEmptyPartition` checks the
+  real document count before it removes a partition, which protects against
+  removing a partition that still holds documents.
 - Partition ids are `max id + 1` over the current partitions, so removing the
   highest partition and creating a new one reuses an id. `IdsConsistent` holds
   because the removal clears the directory in the same transaction.
@@ -1616,6 +1956,10 @@ Keys:
 - `IND`: the ongoing-merge indicator.
 - `Q(t)`: the queue entry written by transaction `t`. The real key is a
   versionstamp, so it is unique per commit and orders entries by commit order.
+  With `PENDING_WRITE_QUEUE_INCARNATION_ENABLED` the key is
+  `(incarnation, versionstamp)`. Toggling that option while the queue is not
+  empty mixes key formats, which fails loudly when the entry is read rather
+  than misordering entries.
 - `SEG`: the directory's file list and id sequence, read and written by every
   write into the directory.
 - `DOC`: the document in the Lucene directory. `REC`: the record.
@@ -1626,9 +1970,11 @@ How the model follows the Java:
   write adds a queue entry and does not touch the directory. If not, it writes
   the directory. Either way it saves the record in the same transaction.
 - The merger runs `mset` (write the indicator, commit), then a drain loop,
-  then `mclear`. Each drain transaction reads the queue at snapshot isolation,
-  applies the oldest entry to the directory, and clears the entry with a read
-  conflict on its key.
+  then `mclear`. In the Java the indicator write is buffered in the agile
+  context and commits together with the file lock acquisition, so that
+  transaction also reads and writes the lock key. Each drain transaction reads
+  the queue at snapshot isolation, applies the oldest entry to the directory,
+  and clears the entry with a read conflict on its key.
 - `mclear` reads the queue without snapshot. If any entry exists it throws,
   and the merger goes back to drain. If the queue is empty it clears the
   indicator.
@@ -1647,14 +1993,29 @@ How the model follows the Java:
 ### Modelling choices
 
 - One document, one merger, and up to two user writes. A write is a save or a
-  delete, and the queue entry carries the operation.
+  delete, and the queue entry carries the operation. Only one merger
+  transaction runs at a time, so two drainers never overlap. In the Java two
+  drains can overlap: the first merge releases the file lock before it drains,
+  so a second `mergeIndex` can take the lock and drain alongside it.
 - The merge itself is not modelled: the indicator window and the drain are.
+  A merge that fails is not modelled either. In the Java a merge that fails on
+  the file lock skips the drain, so the indicator stays set with nobody
+  draining (if its buffered write committed). That is a liveness problem;
+  `setMergeRequiredIndexes` makes a later merge pick the index up.
 - The directory file lock and its lease are not modelled. In the Java the
-  merger sets the indicator, then takes the lock, and clears the indicator
-  before it releases the lock. A user write that sees no indicator while the
-  merger still holds the lock fails with `FDBDirectoryLockException`, which is
-  retried. That is an availability blip, not a safety problem, and it is not
-  covered here.
+  merger sets the indicator and takes the lock in one transaction, merges,
+  closes the directory wrapper, which releases the lock, and only then drains
+  the queue in a new wrapper and clears the indicator at the end of the drain.
+  A user write that sees no indicator while the merger still holds the lock
+  fails with `FDBDirectoryLockException`, which is retried. That is an
+  availability blip, not a safety problem, and it is not covered here.
+- Not modelled: `ENABLE_PENDING_WRITE_QUEUE_DURING_MERGE` off (writers then
+  skip the indicator read), the indexer path that throws
+  `EnqueueFromIndexerException` instead of enqueuing, and rebalancing being
+  skipped while an indicator is set.
+- A drain transaction applies one entry; the Java drains a batch with a
+  continuation, which is safe because a newer entry always has a larger
+  versionstamp. The Java drain gives up after 20 retries.
 - Partition counts, the queue size limit, the capacity check and the replay
   writer for queries are not modelled. `PendingWritesQueueTooLargeException`
   is not modelled.
@@ -1694,12 +2055,15 @@ each one produces a wrong query result, not only a failed structural check.
 
 ### What the checks show
 
-- The queue is safe because of three conflicts. The user write's serializable
+- The queue is safe because of two conflicts. The user write's serializable
   read of the indicator conflicts with the merger's set and clear of it. The
-  merger's non-snapshot read of the queue conflicts with a late enqueue. The
-  drain's read conflict on the entry it clears stops two drainers from applying
-  one entry. Removing the first two lets a write overtake or be stranded behind
-  the queue; each is caught.
+  merger's non-snapshot read of the queue conflicts with a late enqueue.
+  Removing either lets a write overtake or be stranded behind the queue; each
+  is caught.
+- The drain's read conflict on the entry it clears is not tested: with one
+  merger there is never a second drainer, and in the model both drains would
+  also conflict on `SEG`. The code comment gives its purpose as keeping the
+  queue size counter from drifting, and the counter is not modelled.
 - Drain reads the queue at snapshot isolation, so enqueues never abort it.
   Enqueues never conflict with each other, because every entry has its own
   versionstamp key.

@@ -418,10 +418,13 @@ NoTwoGaps ==
         ~ (role[history[i].txn].kind = "insert" /\ ~ role[history[i].txn].f
            /\ Cardinality({b \in Points : SK(b) \in DOMAIN history[i].writes}) >= 2)
 
+\* A committed missingRanges whose limit cut off at least one more gap that
+\* existed at the version before its commit.
 NoTruncatedMissing ==
-    \A t \in Txns :
-        ~ (role[t].kind = "missing" /\ txn[t].status = "committed"
-           /\ aux[t].n = MissingLimit /\ MissingLimit < N)
+    \A i \in 1 .. Len(history) :
+        LET t == history[i].txn
+        IN  ~ (role[t].kind = "missing"
+               /\ Len(AbsGapSeq(Cov(FS(i)), role[t].a, role[t].z)) > MissingLimit)
 
 NoConflictAbort ==
     \A t \in Txns : ~ (role[t].kind # "none" /\ txn[t].status = "aborted")

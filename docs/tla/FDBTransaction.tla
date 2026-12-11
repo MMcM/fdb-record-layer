@@ -12,11 +12,14 @@ CONSTANTS
     Txns,       \* transaction identifiers
     KeyOrder    \* a sequence listing every key once, least key first; defines ranges
 
-\* A transaction commits at most once: Commit makes "committed" terminal, and
-\* no action restarts a committed transaction. So store grows by at most
-\* Cardinality(Txns) versions over any run, with no constant needed to bound
-\* it; BoundedAborts below is TLC's only exploration bound, over Abort/Retry
-\* cycles.
+\* Under Spec, a transaction commits at most once: Commit makes "committed"
+\* terminal, and no action restarts a committed transaction. So store grows
+\* by at most Cardinality(Txns) versions over any run, with no constant
+\* needed to bound it; BoundedAborts below is TLC's only exploration bound,
+\* over Abort/Retry cycles. SpecWithUnknownCommits adds CommitUnknown, after
+\* which the client cannot tell whether the commit applied and may Retry, so
+\* there one transaction can commit more than once; BoundedAborts still
+\* bounds those cycles, since CommitUnknown counts toward aborts.
 
 ASSUME
     /\ Keys = {KeyOrder[i] : i \in DOMAIN KeyOrder}
@@ -40,7 +43,9 @@ ASSUME Absent \notin Values /\ Unwritten \notin Values
 
 StoredValue == Values \cup {Absent}
 BufferedValue == Values \cup {Absent, Unwritten}
-TxnStatus == {"idle", "active", "committed", "aborted"}
+\* "unknown": the commit's result was not reported (FDB's
+\* commit_unknown_result); only CommitUnknown reaches it.
+TxnStatus == {"idle", "active", "committed", "aborted", "unknown"}
 
 InitialSnapshot == [k \in Keys |-> Absent]
 EmptyBuffer == [k \in Keys |-> Unwritten]
@@ -49,7 +54,7 @@ VARIABLES
     store,    \* store[v]: committed key -> value map; store[1] is the empty version
     history,  \* commit log, in commit order: txn, readVersion, readSet, writes, writeConflictKeys
     txn,      \* txn[t]: status, readVersion, readSet, writeBuffer, writeConflictKeys
-    aborts,   \* count of transactions that have moved to "aborted"; bounds TLC's Retry exploration
+    aborts,   \* count of moves to "aborted" or "unknown"; bounds TLC's Retry exploration
     observed  \* observed[t][k]: the value t's last Read/SnapshotRead/range read saw for k, if any
 
 vars == <<store, history, txn, aborts, observed>>
@@ -197,6 +202,17 @@ AddWriteConflict(t, lo, hi) ==
     /\ txn' = [txn EXCEPT ![t].writeConflictKeys = @ \cup RangeKeys(lo, hi)]
     /\ UNCHANGED <<store, history, aborts, observed>>
 
+\* Appends t's writes as a new version and logs the commit.
+ApplyCommit(t) ==
+    LET written == WrittenKeys(t)
+        newSnapshot == [k \in Keys |->
+            IF k \in written THEN txn[t].writeBuffer[k] ELSE store[Len(store)][k]]
+    IN  /\ store' = Append(store, newSnapshot)
+        /\ history' = Append(history, [txn |-> t, readVersion |-> txn[t].readVersion,
+                                        readSet |-> txn[t].readSet,
+                                        writes |-> [k \in written |-> txn[t].writeBuffer[k]],
+                                        writeConflictKeys |-> txn[t].writeConflictKeys])
+
 \* Atomic check-and-apply: a read-only commit always succeeds; a writing
 \* commit aborts on conflict, else appends a new version.
 Commit(t) ==
@@ -210,16 +226,35 @@ Commit(t) ==
                THEN /\ txn' = [txn EXCEPT ![t].status = "aborted"]
                     /\ aborts' = aborts + 1
                     /\ UNCHANGED <<store, history, observed>>
-               ELSE LET written == WrittenKeys(t)
-                        newSnapshot == [k \in Keys |->
-                            IF k \in written THEN txn[t].writeBuffer[k] ELSE store[Len(store)][k]]
-                    IN  /\ store' = Append(store, newSnapshot)
-                        /\ history' = Append(history, [txn |-> t, readVersion |-> txn[t].readVersion,
-                                                        readSet |-> txn[t].readSet,
-                                                        writes |-> [k \in written |-> txn[t].writeBuffer[k]],
-                                                        writeConflictKeys |-> txn[t].writeConflictKeys])
-                        /\ txn' = [txn EXCEPT ![t].status = "committed"]
-                        /\ UNCHANGED <<aborts, observed>>
+               ELSE /\ ApplyCommit(t)
+                    /\ txn' = [txn EXCEPT ![t].status = "committed"]
+                    /\ UNCHANGED <<aborts, observed>>
+
+\* A writing commit whose result the client never learns: FDB's
+\* commit_unknown_result (error 1021), FDBException.isMaybeCommitted(). The
+\* commit either applied or did not; either way t moves to "unknown", from
+\* which Retry restarts it. A read-only commit never reaches the cluster,
+\* so it never gets this result. The commit applies atomically here, before
+\* the client sees "unknown"; the model has no commit still in flight
+\* after the client retries.
+CommitUnknownApplied(t) ==
+    /\ txn[t].status = "active"
+    /\ HasWrites(t)
+    /\ ~HasConflict(t)
+    /\ ApplyCommit(t)
+    /\ txn' = [txn EXCEPT ![t].status = "unknown"]
+    /\ aborts' = aborts + 1
+    /\ UNCHANGED observed
+
+\* The other outcome: nothing applied, whether or not t had a conflict.
+CommitUnknownNotApplied(t) ==
+    /\ txn[t].status = "active"
+    /\ HasWrites(t)
+    /\ txn' = [txn EXCEPT ![t].status = "unknown"]
+    /\ aborts' = aborts + 1
+    /\ UNCHANGED <<store, history, observed>>
+
+CommitUnknown(t) == CommitUnknownApplied(t) \/ CommitUnknownNotApplied(t)
 
 Abort(t) ==
     /\ txn[t].status = "active"
@@ -227,9 +262,11 @@ Abort(t) ==
     /\ aborts' = aborts + 1
     /\ UNCHANGED <<store, history, observed>>
 
-\* Restarts t with a fresh read version after a conflict abort.
+\* Restarts t with a fresh read version after a conflict abort, or after an
+\* unknown commit result, as FDBDatabaseRunnerImpl does for any retryable
+\* FDBException, maybe-committed ones included.
 Retry(t) ==
-    /\ txn[t].status = "aborted"
+    /\ txn[t].status \in {"aborted", "unknown"}
     /\ StartTxn(t)
     /\ UNCHANGED <<store, history, aborts>>
 
@@ -259,6 +296,14 @@ NextWithExplicitConflicts ==
 
 SpecWithExplicitConflicts == Init /\ [][NextWithExplicitConflicts]_vars
 
+\* Next, plus CommitUnknown. Separate from Next for the same reason as
+\* NextWithExplicitConflicts: Spec, and every spec that instantiates this
+\* module, never reaches "unknown", so their state spaces are unchanged.
+NextWithUnknownCommits ==
+    Next \/ \E t \in Txns : CommitUnknown(t)
+
+SpecWithUnknownCommits == Init /\ [][NextWithUnknownCommits]_vars
+
 -----------------------------------------------------------------------------
 \* TLC configuration helpers
 
@@ -277,6 +322,11 @@ PermsAndValues == Perms \cup ValuePerms
 
 \* State constraint: caps TLC's exploration of Abort/Retry cycles.
 BoundedAborts == aborts <= 2
+
+\* A tighter cap for SpecWithUnknownCommits: each applied CommitUnknown
+\* appends a store version that Retry can then build on, so under
+\* BoundedAborts that spec had not converged after 15 minutes; see the README.
+BoundedOneAbort == aborts <= 1
 
 -----------------------------------------------------------------------------
 \* Properties
@@ -330,8 +380,10 @@ SnapshotConsistency ==
             THEN observed[t][k].value = txn[t].writeBuffer[k]
             ELSE observed[t][k].value = store[txn[t].readVersion][k]
 
-\* Confirms the module header's claim that a transaction commits at most
-\* once: each transaction id appears in history at most once.
+\* Confirms the module header's claim that, under Spec, a transaction commits
+\* at most once: each transaction id appears in history at most once.
+\* SpecWithUnknownCommits violates it: an unknown result that did apply,
+\* then a Retry that commits again.
 CommitsAtMostOnce ==
     \A t \in Txns : Cardinality({i \in 1 .. Len(history) : history[i].txn = t}) <= 1
 

@@ -403,4 +403,61 @@ AddWriteConflictExpected ==
 
 AddWriteConflictReachesEnd == <>(step = 7)
 
+-----------------------------------------------------------------------------
+\* Unknown result, applied: t1 reads k1 and writes v1, and its commit applies
+\* but reports an unknown result. Its retry reads k1 again, now seeing its
+\* own first attempt's v1, writes v2, and commits: t1 is in history twice.
+\* A transaction body that is not idempotent gets applied twice.
+
+UnknownCommitAppliedNext ==
+    \/ /\ step = 0 /\ Begin(t1) /\ step' = 1
+    \/ /\ step = 1 /\ Read(t1, k1) /\ step' = 2
+    \/ /\ step = 2 /\ Write(t1, k1, v1) /\ step' = 3
+    \/ /\ step = 3 /\ CommitUnknownApplied(t1) /\ step' = 4
+    \/ /\ step = 4 /\ Retry(t1) /\ step' = 5
+    \/ /\ step = 5 /\ Read(t1, k1) /\ step' = 6
+    \/ /\ step = 6 /\ Write(t1, k1, v2) /\ step' = 7
+    \/ /\ step = 7 /\ Commit(t1) /\ step' = 8
+
+UnknownCommitAppliedSpec == TestInit /\ [][UnknownCommitAppliedNext]_TestVars /\ WF_TestVars(UnknownCommitAppliedNext)
+
+UnknownCommitAppliedExpected ==
+    /\ step = 4 => /\ txn[t1].status = "unknown"
+                   /\ Len(store) = 2
+    /\ step = 8 => /\ txn[t1].status = "committed"
+                   /\ Len(history) = 2
+                   /\ history[1].txn = t1 /\ history[2].txn = t1
+                   /\ observed[t1][k1].value = v1
+                   /\ store[3][k1] = v2
+                   /\ ~CommitsAtMostOnce
+
+UnknownCommitAppliedReachesEnd == <>(step = 8)
+
+-----------------------------------------------------------------------------
+\* Unknown result, not applied: the same script, but the first commit does
+\* not apply. The retry sees k1 still Absent and commits once.
+
+UnknownCommitNotAppliedNext ==
+    \/ /\ step = 0 /\ Begin(t1) /\ step' = 1
+    \/ /\ step = 1 /\ Read(t1, k1) /\ step' = 2
+    \/ /\ step = 2 /\ Write(t1, k1, v1) /\ step' = 3
+    \/ /\ step = 3 /\ CommitUnknownNotApplied(t1) /\ step' = 4
+    \/ /\ step = 4 /\ Retry(t1) /\ step' = 5
+    \/ /\ step = 5 /\ Read(t1, k1) /\ step' = 6
+    \/ /\ step = 6 /\ Write(t1, k1, v2) /\ step' = 7
+    \/ /\ step = 7 /\ Commit(t1) /\ step' = 8
+
+UnknownCommitNotAppliedSpec == TestInit /\ [][UnknownCommitNotAppliedNext]_TestVars /\ WF_TestVars(UnknownCommitNotAppliedNext)
+
+UnknownCommitNotAppliedExpected ==
+    /\ step = 4 => /\ txn[t1].status = "unknown"
+                   /\ Len(store) = 1
+    /\ step = 8 => /\ txn[t1].status = "committed"
+                   /\ Len(history) = 1
+                   /\ observed[t1][k1].value = Absent
+                   /\ store[2][k1] = v2
+                   /\ CommitsAtMostOnce
+
+UnknownCommitNotAppliedReachesEnd == <>(step = 8)
+
 =============================================================================

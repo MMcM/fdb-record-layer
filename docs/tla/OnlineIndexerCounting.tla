@@ -10,7 +10,7 @@ CONSTANTS
     MaxVal,                \* record values are 1 .. MaxVal
     Mode,                  \* "counting" (WRITE_ONLY) or "tracking" (WRITE_ONLY_WITH_TRACKING)
     SeedRecord,            \* whether record 1 exists, already counted, before any transaction
-    ChunkRecordConflict,   \* whether a chunk's record scan adds a read conflict
+    ChunkRecordConflict,   \* whether a chunk's records get a read conflict: the scan's, or with tracking one per indexed record
     ChunkRangeSetConflict, \* whether a chunk reads the whole range set with a read conflict
     HeartbeatReadConflict, \* whether a chunk reads the heartbeats with a read conflict (not so in mutual indexing)
     UserReadsRangeSet,     \* whether a user write reads the range set with a read conflict
@@ -102,7 +102,7 @@ PcValues == {"idle", "done", "failed",
              "w_tbdec", "w_wr", "w_wd", "w_wt",
              "t_state", "t_hb", "t_decide", "t_setState", "t_clearD", "t_clearB", "t_clearT",
              "t_clearH", "t_hbwrite",
-             "c_state", "c_missing", "c_hb", "c_decide", "c_scan", "c_trk", "c_delta", "c_built",
+             "c_state", "c_missing", "c_hb", "c_decide", "c_scan", "c_trk", "c_conf", "c_delta", "c_built",
              "c_hbwrite",
              "f_state", "f_missing", "f_decide", "f_clearS", "f_clearB", "f_clearT", "f_clearH",
              "commit"}
@@ -293,7 +293,8 @@ T0Step(t) ==
         \/ pc[t] = "t_decide" /\ prev = BuildState /\ ~ OthersBeat(t) /\ Pure(t, "t_hbwrite", A(t))
         \/ pc[t] = "t_decide" /\ prev = BuildState /\ OthersBeat(t)
            /\ (Pure(t, "t_hbwrite", A(t)) \/ FailTxn(t))
-        \* Another build state: not this mode's build.
+        \* Another write-only state. Unreachable with a single Mode; the Java
+        \* would continue the build in whatever write-only state it finds.
         \/ pc[t] = "t_decide" /\ prev \notin {Readable, BuildState} /\ FailTxn(t)
         \/ /\ pc[t] = "t_setState"
            /\ FDB!Write(t, StateKey, BuildState)
@@ -318,14 +319,19 @@ T0Step(t) ==
 \* A build chunk: read the state, the range set and the heartbeats, scan the
 \* first missing records, add one delta for the records it indexes, write
 \* their range set keys, and write the heartbeat. With tracking, a chunk skips
-\* the records a user write already indexed and tracked.
+\* the records a user write already indexed and tracked
+\* (IndexingBase.updateMaintainerBuilder).
+
+\* Whether a chunk indexes record r: the record exists and, with tracking, is
+\* not tracked.
+ChunkIndexes(t, r) ==
+    /\ Seen(t, RKey(r)) # Absent
+    /\ ~ (Mode = "tracking" /\ TrackedSkipped /\ Seen(t, TKey(r)) = "Tracked")
 
 RECURSIVE ChunkSum(_, _, _)
 ChunkSum(t, lo, hi) ==
     IF lo > hi THEN 0
-    ELSE (IF Mode = "tracking" /\ TrackedSkipped /\ Seen(t, TKey(lo)) = "Tracked"
-          THEN 0 ELSE ValAt(t, lo))
-         + ChunkSum(t, lo + 1, hi)
+    ELSE (IF ChunkIndexes(t, lo) THEN ValAt(t, lo) ELSE 0) + ChunkSum(t, lo + 1, hi)
 
 ChunkStep(t) ==
     LET i == role[t].who
@@ -353,17 +359,28 @@ ChunkStep(t) ==
            /\ \E hi \in lo .. NumRecs :
                 /\ \A r \in lo .. hi : r \in un
                 /\ Pure(t, "c_scan", [A(t) EXCEPT !.lo = lo, !.hi = hi, !.cur = lo])
+        \* WRITE_ONLY scans its records with a conflict. With tracking
+        \* (canUseSnapshotResolution), the records and the tracking table are
+        \* read at snapshot isolation, and c_conf adds a read conflict on each
+        \* record the chunk indexes. A tracked record, or one a user inserts
+        \* after the chunk's read version (an insert is always tracked), gets
+        \* no conflict.
         \/ /\ pc[t] = "c_scan"
-           /\ IF ChunkRecordConflict
+           /\ IF Mode = "counting" /\ ChunkRecordConflict
               THEN FDB!RangeRead(t, RKey(a.lo), RKey(a.hi))
               ELSE FDB!SnapshotRangeRead(t, RKey(a.lo), RKey(a.hi))
            /\ Fdb(t, "c_trk")
-        \* The tracking table is read with a conflict, so a user write that
-        \* tracks a record in the chunk conflicts with the chunk.
         \/ /\ pc[t] = "c_trk"
            /\ IF Mode = "tracking"
-              THEN FDB!RangeRead(t, TKey(a.lo), TKey(a.hi)) ELSE UNCHANGED fdbVars
-           /\ Fdb(t, "c_delta")
+              THEN FDB!SnapshotRangeRead(t, TKey(a.lo), TKey(a.hi)) ELSE UNCHANGED fdbVars
+           /\ Fdb(t, IF Mode = "tracking" /\ ChunkRecordConflict THEN "c_conf" ELSE "c_delta")
+        \* One record at a time, from a.lo; a.cur is back at a.lo for c_built.
+        \/ /\ pc[t] = "c_conf"
+           /\ IF ChunkIndexes(t, a.cur)
+              THEN FDB!AddReadConflict(t, RKey(a.cur), RKey(a.cur)) ELSE UNCHANGED fdbVars
+           /\ Go(t, IF a.cur < a.hi THEN "c_conf" ELSE "c_delta")
+           /\ aux' = [aux EXCEPT ![t] = [A(t) EXCEPT !.cur = IF a.cur < a.hi THEN a.cur + 1 ELSE a.lo]]
+           /\ UNCHANGED <<role, failed, ph>>
         \/ /\ pc[t] = "c_delta"
            /\ IF ChunkSum(t, a.lo, a.hi) # 0
               THEN FDB!Write(t, DKey(t), ToString(ChunkSum(t, a.lo, a.hi)))
